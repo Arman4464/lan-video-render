@@ -1,6 +1,6 @@
 param(
   [string]$InstallDir = "C:\lan-render",
-  [string]$RepoZipUrl = "",
+  [string]$RepoZipUrl = "https://github.com/Arman4464/lan-video-render/archive/refs/heads/main.zip",
   [int]$Port = 8787
 )
 

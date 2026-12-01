@@ -5,12 +5,13 @@ Zero-dependency distributed video render server, web dashboard, and LLM-ready CL
 ## Quick Start
 
 ### 1. On the Render PC (the better PC with GT 710)
-1. Copy the `lan-render` folder to the render PC (Node.js 18+ and FFmpeg required).
-2. Double-click `start-server.bat` or run in PowerShell:
-   ```powershell
-   .\start-server.ps1
-   ```
-3. Note the LAN URL printed in the console (e.g., `http://192.168.1.50:8787`). Open it in any browser on your network to access the **Web Dashboard**.
+**Easiest (1-line PowerShell, nothing to download first):**
+```powershell
+irm https://raw.githubusercontent.com/Arman4464/lan-video-render/main/setup-gt710.ps1 | iex
+```
+Or download/clone this repo and double-click `SETUP-GT710-PC.bat` (installs Node.js & FFmpeg if missing, opens firewall port `8787`, creates a Desktop shortcut, and starts the server).
+
+Note the LAN URL printed in the console (e.g., `http://192.168.1.50:8787`). Open it in any browser on your network to access the **Web Dashboard**.
 
 ### 2. On Your Slow PC (Client & Antigravity)
 1. Link the CLI globally (already done if built here):
