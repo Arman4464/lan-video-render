@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LAN Render Farm</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-mark">▶</div>
+      <div>
+        <div class="brand-title">
+          <h1>LAN Render Farm</h1>
+          <span class="pill" id="hostBadge">
+            <span class="dot" id="healthDot"></span>
+            <span id="hostText">Connecting...</span>
+          </span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <input type="password" id="tokenInput" placeholder="Bearer Token (optional)" aria-label="Auth Token" />
+      <button class="btn secondary" id="refreshBtn">↻ Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- KPI Strip -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Worker CPU & RAM</div>
+        <div class="kpi-val" id="kpiCpu">—</div>
+        <div class="kpi-sub" id="kpiRam">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">GPU & Encoder</div>
+        <div class="kpi-val" id="kpiGpu">—</div>
+        <div class="kpi-sub" id="kpiEncoder">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active / Queued</div>
+        <div class="kpi-val" id="kpiQueue">0 / 0</div>
+        <div class="kpi-sub" id="kpiConc">Max concurrency: 1</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Completed / Failed</div>
+        <div class="kpi-val" id="kpiTotals">0 / 0</div>
+        <div class="kpi-sub" id="kpiAvg">Avg render: —</div>
+      </div>
+    </section>
+
+    <div id="hwNotes" class="notes"></div>
+
+    <!-- Main 2-Col Studio Grid -->
+    <section class="studio-grid">
+      <!-- Left: Submit Job -->
+      <div class="card">
+        <div class="card-head">
+          <h2>New Render Job</h2>
+          <div class="preset-row">
+            <button type="button" class="chip" data-preset="node">Roblox Short</button>
+            <button type="button" class="chip" data-preset="remotion">Remotion</button>
+            <button type="button" class="chip" data-preset="ffmpeg">FFmpeg x264</button>
+          </div>
+        </div>
+
+        <form id="submitForm" class="form">
+          <div class="row">
+            <label>
+              Job Name
+              <input type="text" id="jobName" placeholder="my-video-render" />
+            </label>
+            <label>
+              Pipeline Type
+              <select id="jobType">
+                <option value="node">Node / Roblox Short (render.mjs)</option>
+                <option value="remotion">Remotion Project</option>
+                <option value="ffmpeg">FFmpeg Pipeline</option>
+                <option value="custom">Custom Command</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            Render Command
+            <input type="text" id="jobCmd" placeholder="node render.mjs" />
+          </label>
+
+          <div class="row">
+            <label>
+              Output Filename (optional)
+              <input type="text" id="jobOut" placeholder="output.mp4" />
+            </label>
+            <label>
+              Auto-Retries on Failure
+              <select id="jobRetries">
+                <option value="0">0 retries</option>
+                <option value="1" selected>1 retry</option>
+                <option value="2">2 retries</option>
+                <option value="3">3 retries</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="dropzone" id="dropzone">
+            <input type="file" id="jobFile" />
+            <div class="dropzone-text" id="dropzoneText">
+              <strong>Drop project archive (.tar.gz / .zip) or media file</strong>
+              <span>or click to browse — resumable chunked upload</span>
+            </div>
+          </div>
+
+          <div id="uploadProgressWrap" class="progress-wrap" style="display:none;">
+            <div class="progress-meta">
+              <span id="uploadStatusText">Uploading...</span>
+              <span id="uploadPctText">0%</span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" id="uploadProgressFill"></div></div>
+          </div>
+
+          <button type="submit" class="btn primary full" id="submitBtn">Queue Render Job</button>
+        </form>
+      </div>
+
+      <!-- Right: Live Inspector & Preview -->
+      <div class="card inspector-card">
+        <div class="card-head">
+          <h2 id="logTitle">Job Inspector</h2>
+          <div class="inspector-actions">
+            <label class="toggle-inline">
+              <input type="checkbox" id="autoScrollToggle" checked /> Auto-scroll
+            </label>
+            <button type="button" class="btn sm secondary" id="copyLogBtn">Copy Logs</button>
+          </div>
+        </div>
+        <pre id="logOutput" class="log-box">Select a job from the queue below to stream live logs and preview rendered video.</pre>
+        <div id="videoPreviewWrap" class="preview-wrap" style="display:none;">
+          <video id="videoPreview" controls playsinline></video>
+          <div id="downloadLinks" class="download-links"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Queue & History -->
+    <section class="card">
+      <div class="card-head wrap">
+        <div class="filter-group">
+          <h2>Render Queue & History</h2>
+          <div class="filter-pills" id="filterPills">
+            <button type="button" class="chip active" data-filter="all">All</button>
+            <button type="button" class="chip" data-filter="active">Active</button>
+            <button type="button" class="chip" data-filter="queued">Queued</button>
+            <button type="button" class="chip" data-filter="completed">Completed</button>
+            <button type="button" class="chip" data-filter="failed">Failed</button>
+          </div>
+        </div>
+        <div class="queue-tools">
+          <input type="search" id="searchInput" placeholder="Filter jobs..." />
+          <button type="button" class="btn sm secondary" id="cleanupBtn">Clear Finished</button>
+        </div>
+      </div>
+      <div id="jobsList" class="jobs-list">
+        <div class="muted">No jobs yet.</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

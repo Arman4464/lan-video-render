@@ -1,0 +1,573 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { detectCapabilities } from './capabilities.mjs';
+import { RenderRunner } from './runner.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = process.env.LAN_RENDER_DATA_DIR || path.join(ROOT_DIR, 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '0.0.0.0';
+const AUTH_TOKEN = process.env.RENDER_TOKEN || '';
+const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS || 1));
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.gif': 'image/gif',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+};
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data, null, 2);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(body);
+}
+
+function isAuthorized(req, urlObj) {
+  if (!AUTH_TOKEN) return true;
+  const auth = req.headers.authorization || '';
+  if (auth === `Bearer ${AUTH_TOKEN}`) return true;
+  if (urlObj.searchParams.get('token') === AUTH_TOKEN) return true;
+  return false;
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024 * 5) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function parseMultipart(req, boundary, destDir) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('error', reject);
+    req.on('end', () => {
+      try {
+        const buf = Buffer.concat(chunks);
+        const sep = Buffer.from(`--${boundary}`);
+        const fields = {};
+        const files = [];
+
+        let pos = buf.indexOf(sep);
+        while (pos !== -1) {
+          const start = pos + sep.length;
+          if (buf.subarray(start, start + 2).toString() === '--') break;
+          const partStart = start + 2; // skip \r\n
+          const nextPos = buf.indexOf(sep, partStart);
+          if (nextPos === -1) break;
+
+          const part = buf.subarray(partStart, nextPos - 2); // strip trailing \r\n
+          const headerEnd = part.indexOf(Buffer.from('\r\n\r\n'));
+          if (headerEnd !== -1) {
+            const headerStr = part.subarray(0, headerEnd).toString('utf8');
+            const bodyBuf = part.subarray(headerEnd + 4);
+            const nameMatch = headerStr.match(/name="([^"]+)"/);
+            const fileMatch = headerStr.match(/filename="([^"]*)"/);
+            const fieldName = nameMatch ? nameMatch[1] : 'field';
+
+            if (fileMatch && fileMatch[1]) {
+              const safeName = path.basename(fileMatch[1]).replace(/[^\w.\-() ]+/g, '_');
+              const savedPath = path.join(destDir, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`);
+              fs.writeFileSync(savedPath, bodyBuf);
+              files.push({ fieldName, originalName: safeName, path: savedPath, size: bodyBuf.length });
+            } else {
+              fields[fieldName] = bodyBuf.toString('utf8');
+            }
+          }
+          pos = nextPos;
+        }
+        resolve({ fields, files });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
+function serveFileWithRange(req, res, filePath, downloadName = null) {
+  if (!fs.existsSync(filePath)) {
+    sendJson(res, 404, { error: 'File not found' });
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const headers = {
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+  };
+  if (downloadName) {
+    headers['Content-Disposition'] = `attachment; filename="${downloadName}"`;
+  }
+
+  const range = req.headers.range;
+  if (range) {
+    const match = range.match(/bytes=(\d+)-(\d*)/);
+    if (match) {
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+      if (start >= stat.size || start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        ...headers,
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Content-Length': end - start + 1,
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+  }
+
+  res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+async function main() {
+  console.log('[lan-render] Detecting hardware and encoder capabilities...');
+  const capabilities = await detectCapabilities();
+  const runner = new RenderRunner({
+    dataDir: DATA_DIR,
+    maxConcurrent: MAX_CONCURRENT,
+    capabilities,
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Lan-Render-Meta, X-Offset',
+      });
+      res.end();
+      return;
+    }
+
+    // API routes
+    if (pathname.startsWith('/api/')) {
+      if (!isAuthorized(req, urlObj)) {
+        sendJson(res, 401, { error: 'Unauthorized. Provide valid Bearer token.' });
+        return;
+      }
+
+      try {
+        // GET /api/health
+        if (req.method === 'GET' && pathname === '/api/health') {
+          sendJson(res, 200, {
+            ok: true,
+            uptimeSec: Math.round(process.uptime()),
+            activeJobs: runner.runningCount,
+            queuedJobs: runner.queue.length,
+            maxConcurrent: runner.maxConcurrent,
+          });
+          return;
+        }
+
+        // GET /api/capabilities
+        if (req.method === 'GET' && pathname === '/api/capabilities') {
+          sendJson(res, 200, {
+            ...capabilities,
+            queue: {
+              active: runner.runningCount,
+              queued: runner.queue.length,
+              maxConcurrent: runner.maxConcurrent,
+            },
+          });
+          return;
+        }
+
+        // GET /api/jobs
+        if (req.method === 'GET' && pathname === '/api/jobs') {
+          sendJson(res, 200, { jobs: runner.listJobs() });
+          return;
+        }
+
+        // POST /api/jobs/cleanup
+        if (req.method === 'POST' && pathname === '/api/jobs/cleanup') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const statuses = Array.isArray(body.statuses) ? body.statuses : ['completed', 'failed', 'cancelled'];
+          const removed = runner.cleanupJobs(statuses);
+          // Also prune stale incomplete uploads > 24h
+          let prunedUploads = 0;
+          const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+          for (const entry of fs.readdirSync(UPLOADS_DIR)) {
+            const p = path.join(UPLOADS_DIR, entry);
+            try {
+              const st = fs.statSync(p);
+              if (st.mtimeMs < cutoff) {
+                fs.rmSync(p, { force: true });
+                prunedUploads++;
+              }
+            } catch { /* ignore */ }
+          }
+          sendJson(res, 200, { ok: true, removed, prunedUploads });
+          return;
+        }
+
+        // Resumable Upload: POST /api/jobs/upload/init
+        if (req.method === 'POST' && pathname === '/api/jobs/upload/init') {
+          const body = await readJsonBody(req);
+          const rawKey = body.uploadKey || `${body.filename || 'bundle.tar.gz'}-${body.totalBytes || 0}`;
+          const uploadId = crypto.createHash('sha256').update(String(rawKey)).digest('hex').slice(0, 24);
+          const partPath = path.join(UPLOADS_DIR, `${uploadId}.part`);
+          const metaPath = path.join(UPLOADS_DIR, `${uploadId}.meta.json`);
+
+          let receivedBytes = 0;
+          if (fs.existsSync(partPath)) {
+            receivedBytes = fs.statSync(partPath).size;
+          } else {
+            fs.writeFileSync(partPath, Buffer.alloc(0));
+          }
+          fs.writeFileSync(metaPath, JSON.stringify({
+            uploadId,
+            filename: path.basename(body.filename || 'bundle.tar.gz').replace(/[^\w.\-() ]+/g, '_'),
+            totalBytes: Number(body.totalBytes || 0),
+            meta: body.meta || {},
+          }));
+          sendJson(res, 200, { uploadId, receivedBytes });
+          return;
+        }
+
+        // Resumable Upload: GET/PUT /api/jobs/upload/:uploadId and POST /complete
+        const upMatch = pathname.match(/^\/api\/jobs\/upload\/([a-f0-9]+)(?:\/(complete))?$/i);
+        if (upMatch) {
+          const uploadId = upMatch[1];
+          const action = upMatch[2] || '';
+          const partPath = path.join(UPLOADS_DIR, `${uploadId}.part`);
+          const metaPath = path.join(UPLOADS_DIR, `${uploadId}.meta.json`);
+
+          if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+            return sendJson(res, 404, { error: 'Upload session not found' });
+          }
+          const session = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+
+          if (req.method === 'GET' && !action) {
+            const receivedBytes = fs.statSync(partPath).size;
+            return sendJson(res, 200, { uploadId, receivedBytes, totalBytes: session.totalBytes });
+          }
+
+          if (req.method === 'PUT' && !action) {
+            const offset = Number(req.headers['x-offset'] ?? -1);
+            const currentSize = fs.statSync(partPath).size;
+            if (offset !== currentSize) {
+              return sendJson(res, 409, {
+                error: `Offset mismatch: expected ${currentSize}, got ${offset}`,
+                receivedBytes: currentSize,
+              });
+            }
+            await new Promise((resolve, reject) => {
+              const ws = fs.createWriteStream(partPath, { flags: 'a' });
+              req.pipe(ws);
+              ws.on('finish', resolve);
+              ws.on('error', reject);
+              req.on('error', reject);
+            });
+            const receivedBytes = fs.statSync(partPath).size;
+            return sendJson(res, 200, { uploadId, receivedBytes });
+          }
+
+          if (req.method === 'POST' && action === 'complete') {
+            const finalPath = path.join(UPLOADS_DIR, `${Date.now()}-${uploadId.slice(0, 6)}-${session.filename}`);
+            fs.renameSync(partPath, finalPath);
+            fs.rmSync(metaPath, { force: true });
+
+            const meta = session.meta || {};
+            const lower = session.filename.toLowerCase();
+            const isArchive = lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar') || lower.endsWith('.zip');
+            const job = runner.createJob({
+              name: meta.name || session.filename,
+              type: meta.type || 'custom',
+              cmd: meta.cmd || '',
+              outputFile: meta.outputFile || null,
+              env: meta.env || {},
+              maxRetries: meta.maxRetries ?? 1,
+              archivePath: isArchive ? finalPath : null,
+              inputFiles: isArchive ? (meta.inputFiles || []) : [session.filename],
+            });
+            if (!isArchive) {
+              fs.renameSync(finalPath, path.join(runner.getRawJob(job.id).workDir, session.filename));
+            }
+            return sendJson(res, 201, { job });
+          }
+        }
+
+        // POST /api/jobs/stream (CLI streaming upload)
+        if (req.method === 'POST' && pathname === '/api/jobs/stream') {
+          const metaHeader = req.headers['x-lan-render-meta'];
+          let meta = {};
+          if (metaHeader) {
+            meta = JSON.parse(Buffer.from(String(metaHeader), 'base64').toString('utf8'));
+          }
+          const filename = path.basename(meta.filename || 'bundle.tar.gz').replace(/[^\w.\-() ]+/g, '_');
+          const uploadPath = path.join(UPLOADS_DIR, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${filename}`);
+
+          await new Promise((resolve, reject) => {
+            const ws = fs.createWriteStream(uploadPath);
+            req.pipe(ws);
+            ws.on('finish', resolve);
+            ws.on('error', reject);
+            req.on('error', reject);
+          });
+
+          const lower = filename.toLowerCase();
+          const isArchive = lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar') || lower.endsWith('.zip');
+          const job = runner.createJob({
+            name: meta.name || filename,
+            type: meta.type || 'custom',
+            cmd: meta.cmd || '',
+            outputFile: meta.outputFile || null,
+            env: meta.env || {},
+            archivePath: isArchive ? uploadPath : null,
+            inputFiles: isArchive ? (meta.inputFiles || []) : [filename],
+          });
+
+          if (!isArchive) {
+            fs.renameSync(uploadPath, path.join(runner.getRawJob(job.id).workDir, filename));
+          }
+
+          sendJson(res, 201, { job });
+          return;
+        }
+
+        // POST /api/jobs (Web UI multipart or JSON)
+        if (req.method === 'POST' && pathname === '/api/jobs') {
+          const ct = req.headers['content-type'] || '';
+          if (ct.includes('multipart/form-data')) {
+            const boundaryMatch = ct.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+            if (!boundaryMatch) {
+              sendJson(res, 400, { error: 'Missing multipart boundary' });
+              return;
+            }
+            const boundary = boundaryMatch[1] || boundaryMatch[2];
+            const { fields, files } = await parseMultipart(req, boundary, UPLOADS_DIR);
+
+            let archivePath = null;
+            const inputFiles = [];
+            for (const f of files) {
+              const lower = f.originalName.toLowerCase();
+              if (!archivePath && (lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar') || lower.endsWith('.zip'))) {
+                archivePath = f.path;
+              } else {
+                inputFiles.push({ savedPath: f.path, originalName: f.originalName });
+              }
+            }
+
+            const job = runner.createJob({
+              name: fields.name || files[0]?.originalName || 'web-render',
+              type: fields.type || 'custom',
+              cmd: fields.cmd || '',
+              outputFile: fields.outputFile || null,
+              archivePath,
+              inputFiles: inputFiles.map((f) => f.originalName),
+            });
+
+            const rawJob = runner.getRawJob(job.id);
+            for (const f of inputFiles) {
+              fs.renameSync(f.savedPath, path.join(rawJob.workDir, f.originalName));
+            }
+
+            sendJson(res, 201, { job });
+            return;
+          }
+
+          const body = await readJsonBody(req);
+          const job = runner.createJob({
+            name: body.name || 'json-render',
+            type: body.type || 'custom',
+            cmd: body.cmd || '',
+            outputFile: body.outputFile || null,
+            env: body.env || {},
+          });
+          sendJson(res, 201, { job });
+          return;
+        }
+
+        // Job-specific routes: /api/jobs/:id/...
+        const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)(?:\/(.+))?$/);
+        if (jobMatch) {
+          const jobId = decodeURIComponent(jobMatch[1]);
+          const sub = jobMatch[2] || '';
+
+          if (req.method === 'GET' && sub === '') {
+            const job = runner.getJob(jobId);
+            if (!job) return sendJson(res, 404, { error: 'Job not found' });
+            return sendJson(res, 200, { job });
+          }
+
+          if (req.method === 'GET' && sub === 'logs') {
+            const offset = Number(urlObj.searchParams.get('offset') || 0);
+            const logs = runner.readLogs(jobId, offset);
+            if (!logs) return sendJson(res, 404, { error: 'Job not found' });
+            return sendJson(res, 200, logs);
+          }
+
+          if (req.method === 'GET' && sub === 'stream') {
+            const job = runner.getJob(jobId);
+            if (!job) return sendJson(res, 404, { error: 'Job not found' });
+
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream',
+              'Cache-Control': 'no-cache',
+              Connection: 'keep-alive',
+              'Access-Control-Allow-Origin': '*',
+            });
+
+            const existing = runner.readLogs(jobId, 0);
+            if (existing?.text) {
+              res.write(`event: log\ndata: ${JSON.stringify({ text: existing.text })}\n\n`);
+            }
+            res.write(`event: status\ndata: ${JSON.stringify({ status: job.status })}\n\n`);
+
+            if (['completed', 'failed', 'cancelled'].includes(job.status)) {
+              res.write(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
+              res.end();
+              return;
+            }
+
+            const onLog = (text) => {
+              res.write(`event: log\ndata: ${JSON.stringify({ text })}\n\n`);
+            };
+            const onStatus = (status) => {
+              res.write(`event: status\ndata: ${JSON.stringify({ status })}\n\n`);
+              if (['completed', 'failed', 'cancelled'].includes(status)) {
+                res.write(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
+                cleanup();
+                res.end();
+              }
+            };
+            const cleanup = () => {
+              runner.off(`log:${jobId}`, onLog);
+              runner.off(`status:${jobId}`, onStatus);
+            };
+
+            runner.on(`log:${jobId}`, onLog);
+            runner.on(`status:${jobId}`, onStatus);
+            req.on('close', cleanup);
+            return;
+          }
+
+          if (req.method === 'POST' && sub === 'cancel') {
+            const job = await runner.cancelJob(jobId);
+            if (!job) return sendJson(res, 404, { error: 'Job not found' });
+            return sendJson(res, 200, { job });
+          }
+
+          if (req.method === 'POST' && sub === 'retry') {
+            const job = runner.retryJob(jobId);
+            if (!job) return sendJson(res, 404, { error: 'Job not found' });
+            return sendJson(res, 200, { job });
+          }
+
+          if (req.method === 'DELETE' && sub === '') {
+            const ok = runner.deleteJob(jobId);
+            if (!ok) return sendJson(res, 404, { error: 'Job not found' });
+            return sendJson(res, 200, { ok: true });
+          }
+
+          if (req.method === 'GET' && sub === 'download') {
+            const rawJob = runner.getRawJob(jobId);
+            if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
+            const primary =
+              rawJob.outputs.find((o) => o.name.toLowerCase().endsWith('.mp4')) ||
+              rawJob.outputs[0];
+            if (!primary) return sendJson(res, 404, { error: 'No output files found for this job' });
+            return serveFileWithRange(req, res, path.join(rawJob.outputDir, primary.name), primary.name);
+          }
+
+          if (req.method === 'GET' && sub.startsWith('files/')) {
+            const rawJob = runner.getRawJob(jobId);
+            if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
+            const fileName = path.basename(decodeURIComponent(sub.slice('files/'.length)));
+            const filePath = path.join(rawJob.outputDir, fileName);
+            const download = urlObj.searchParams.get('download') === '1' ? fileName : null;
+            return serveFileWithRange(req, res, filePath, download);
+          }
+        }
+
+        sendJson(res, 404, { error: 'API route not found' });
+      } catch (err) {
+        sendJson(res, 500, { error: err.message || 'Internal server error' });
+      }
+      return;
+    }
+
+    // Static Web UI routes
+    let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const targetPath = path.resolve(PUBLIC_DIR, relPath);
+    if (!targetPath.startsWith(PUBLIC_DIR) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found');
+      return;
+    }
+    serveFileWithRange(req, res, targetPath);
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`\n[lan-render] Render Server listening on http://${HOST}:${PORT}`);
+    for (const ip of capabilities.lanIps) {
+      console.log(`  -> LAN URL (${ip.interface}): http://${ip.address}:${PORT}`);
+    }
+    console.log(`  -> CPU: ${capabilities.cpu.model} (${capabilities.cpu.cores} cores)`);
+    console.log(`  -> RAM: ${capabilities.memory.totalGB} GB`);
+    console.log(`  -> GPU: ${capabilities.gpus.map((g) => g.name).join(', ') || 'None detected'}`);
+    console.log(
+      `  -> FFmpeg: ${capabilities.tools.ffmpeg.available ? 'OK' : 'MISSING'} | Encoder: ${capabilities.renderHints.recommendedEncoder}`
+    );
+    if (capabilities.renderHints.notes.length) {
+      for (const n of capabilities.renderHints.notes) console.log(`  -> Note: ${n}`);
+    }
+    console.log('');
+  });
+}
+
+main().catch((err) => {
+  console.error('[lan-render] Fatal startup error:', err);
+  process.exit(1);
+});

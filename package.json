@@ -1,0 +1,16 @@
+{
+  "name": "lan-render",
+  "version": "1.0.0",
+  "description": "Zero-dependency LAN distributed video render server, web dashboard, and LLM-ready CLI",
+  "type": "module",
+  "bin": {
+    "lan-render": "./cli/lan-render.mjs"
+  },
+  "scripts": {
+    "start": "node server/server.mjs",
+    "cli": "node cli/lan-render.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
