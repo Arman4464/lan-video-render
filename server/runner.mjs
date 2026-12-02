@@ -314,8 +314,7 @@ export class RenderRunner extends EventEmitter {
     }
 
     this._log(job, `[lan-render] Installing npm dependencies (cache key ${hash})...`);
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const exitCode = await this._spawnAndStream(job, npmCmd, ['install', '--no-audit', '--no-fund'], job.workDir);
+    const exitCode = await this._spawnAndStream(job, 'npm install --no-audit --no-fund', [], job.workDir, {}, true);
     if (exitCode !== 0) {
       throw new Error(`npm install failed with exit code ${exitCode}`);
     }
