@@ -90,6 +90,18 @@ function fmtAspect(w, h) {
   return `${w / d}:${h / d}`;
 }
 
+function renderKvChips(pairs) {
+  const valid = pairs.filter(([, v]) => v != null && v !== '');
+  if (!valid.length) return '—';
+  return `<div class="kv-chips">${valid
+    .map(([k, v]) =>
+      k
+        ? `<span class="kv-chip"><span class="kv-k">${escapeHtml(k)}</span> <b>${escapeHtml(v)}</b></span>`
+        : `<span class="kv-chip"><b>${escapeHtml(v)}</b></span>`
+    )
+    .join('')}</div>`;
+}
+
 async function copyTextToClipboard(text) {
   if (window.isSecureContext && navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
@@ -139,7 +151,8 @@ async function loadCapabilities() {
   try {
     const cap = await apiFetch('/api/capabilities');
     dot.className = 'status-dot online';
-    hostText.textContent = `${cap.hostname} · ${cap.lanIps.map((i) => i.address).join(', ') || 'local'}`;
+    const ipList = cap.lanIps.map((i) => i.address).join(', ') || 'local';
+    hostText.textContent = `${cap.hostname} (${ipList})`;
 
     document.getElementById('kpiCpu').textContent = `${cap.cpu.cores} Cores`;
     document.getElementById('kpiCpu').title = cap.cpu.model;
@@ -152,7 +165,7 @@ async function loadCapabilities() {
     const gpus = cap.gpus.map((g) => g.name).join(', ') || 'None';
     document.getElementById('kpiGpu').textContent = gpus;
     document.getElementById('kpiEncoder').textContent =
-      `Encoder: ${cap.renderHints.recommendedEncoder} · NVENC: ${cap.tools.ffmpeg.nvenc ? 'Yes' : 'No'}`;
+      `Encoder: ${cap.renderHints.recommendedEncoder} (${cap.tools.ffmpeg.nvenc ? 'NVENC' : 'CPU'})`;
 
     document.getElementById('kpiQueue').textContent = `${cap.queue.active} / ${cap.queue.queued}`;
     document.getElementById('kpiConc').textContent = `Max concurrency: ${cap.queue.maxConcurrent}`;
@@ -161,7 +174,7 @@ async function loadCapabilities() {
     const resetBtn = document.getElementById('resetCacheBtn');
     const resetLabel = document.getElementById('resetCacheLabel');
     if (resetBtn.dataset.armed !== '1') {
-      resetLabel.textContent = `Reset npm Cache (${cache.entries} · ${cache.totalMB} MB)`;
+      resetLabel.textContent = `Reset npm Cache (${cache.entries}, ${cache.totalMB} MB)`;
     }
     resetBtn.disabled = cap.queue.active > 0 || cap.queue.queued > 0;
 
@@ -233,27 +246,35 @@ function buildQueueRowSummary(j) {
     }
   }
 
-  let speedOrMedia = '—';
+  let speedOrMediaHtml = '<div class="job-col-text">—</div>';
   if (isActive) {
-    const parts = [];
-    if (t.renderFps) parts.push(`${t.renderFps} fps`);
-    else if (t.encodeFps) parts.push(`${t.encodeFps} enc fps`);
-    if (t.encodeSpeed) parts.push(t.encodeSpeed);
-    if (t.etaSec != null) parts.push(`ETA ${fmtDurationMs(t.etaSec * 1000)}`);
-    speedOrMedia = parts.join(' · ') || 'Starting frame 1...';
+    const chips = [];
+    if (t.renderFps) chips.push(['Render', `${t.renderFps} fps`]);
+    else if (t.encodeFps) chips.push(['Encode', `${t.encodeFps} fps`]);
+    if (t.encodeSpeed) chips.push(['Speed', t.encodeSpeed]);
+    if (t.etaSec != null) chips.push(['ETA', fmtDurationMs(t.etaSec * 1000)]);
+    speedOrMediaHtml = chips.length ? renderKvChips(chips) : '<div class="job-col-text">Starting frame 1...</div>';
   } else if (j.outputs?.length) {
     const o = j.outputs.find((item) => item.media?.width) || j.outputs[0];
     const m = o.media;
     if (m?.width && m?.height) {
-      speedOrMedia = `${m.width}×${m.height} · ${m.fps || '?'} fps · ${m.videoCodec || 'video'} · ${fmtBytes(o.size)}`;
+      speedOrMediaHtml = renderKvChips([
+        ['Res', `${m.width}×${m.height}`],
+        ['FPS', m.fps || '?'],
+        ['Codec', m.videoCodec || 'video'],
+        ['Size', fmtBytes(o.size)],
+      ]);
     } else {
-      speedOrMedia = `${o.name} · ${fmtBytes(o.size)}`;
+      speedOrMediaHtml = renderKvChips([
+        ['File', o.name],
+        ['Size', fmtBytes(o.size)],
+      ]);
     }
   } else if (t.inputSpec) {
-    speedOrMedia = t.inputSpec;
+    speedOrMediaHtml = `<div class="job-col-text">${escapeHtml(t.inputSpec)}</div>`;
   }
 
-  return { stageCol, progressBar, speedOrMedia };
+  return { stageCol, progressBar, speedOrMediaHtml };
 }
 
 function renderJobsList(force = false) {
@@ -292,7 +313,7 @@ function renderJobsList(force = false) {
   list.innerHTML = filtered.map((j) => {
     const isActive = ['queued', 'preparing', 'rendering'].includes(j.status);
     const canRetry = ['failed', 'cancelled', 'completed'].includes(j.status);
-    const { stageCol, progressBar, speedOrMedia } = buildQueueRowSummary(j);
+    const { stageCol, progressBar, speedOrMediaHtml } = buildQueueRowSummary(j);
     const dl = j.outputs?.length
       ? `<a class="btn sm success" href="/api/jobs/${encodeURIComponent(j.id)}/download${tokenQuery()}" download>Download</a>`
       : '';
@@ -302,16 +323,20 @@ function renderJobsList(force = false) {
           <div class="job-name-line">
             <span class="job-name">${escapeHtml(j.name)}</span>
             <span class="status-tag ${j.status}">${j.status}</span>
-            <span class="job-col-sub">try ${j.attempts || 1}/${1 + (j.maxRetries ?? 1)}</span>
+            <span class="job-col-sub">Try ${j.attempts || 1}/${1 + (j.maxRetries ?? 1)}</span>
           </div>
-          <div class="job-cmd-sub">${escapeHtml(j.id)} · ${escapeHtml(j.type)} · ${escapeHtml(j.cmd || '(default)')}</div>
+          <div class="job-cmd-sub">
+            <span class="kv-chip"><span class="kv-k">ID</span> <b>${escapeHtml(j.id)}</b></span>
+            <span class="kv-chip"><span class="kv-k">Type</span> <b>${escapeHtml(j.type)}</b></span>
+            <span class="kv-chip"><span class="kv-k">Cmd</span> <b>${escapeHtml(j.cmd || '(default)')}</b></span>
+          </div>
           ${j.error ? `<div class="job-err-inline">${escapeHtml(j.error)}</div>` : ''}
         </div>
         <div class="job-col-frames">
           <div class="job-col-text">${escapeHtml(stageCol)}</div>
           ${progressBar}
         </div>
-        <div class="job-col-text">${escapeHtml(speedOrMedia)}</div>
+        <div>${speedOrMediaHtml}</div>
         <div class="job-col-text">${escapeHtml(fmtDurationDates(j.startedAt, j.finishedAt))}</div>
         <div class="job-actions">
           ${dl}
@@ -357,8 +382,11 @@ function renderInspectorDetails(job) {
   const primaryOutput = (job.outputs || []).find((o) => o.media?.width) || job.outputs?.[0];
   const primaryMedia = primaryOutput?.media;
 
-  document.getElementById('inspJobMeta').textContent =
-    `${job.name} · #${job.id} · ${job.status.toUpperCase()}`;
+  document.getElementById('inspJobMeta').innerHTML = renderKvChips([
+    ['Job', job.name],
+    ['ID', `#${job.id}`],
+    ['Status', job.status.toUpperCase()],
+  ]);
 
   const delBtn = document.getElementById('inspDeleteBtn');
   const isActive = ['queued', 'preparing', 'rendering'].includes(job.status);
@@ -385,15 +413,21 @@ function renderInspectorDetails(job) {
   bar.classList.toggle('done', job.status === 'completed');
   if (job.status === 'completed') {
     bar.value = 100;
-    const totalTxt = fTot ? ` · ${fmtNumber(fTot)} total frames` : '';
-    pctSub.textContent = `100% complete${totalTxt}`;
+    pctSub.innerHTML = renderKvChips([
+      ['Progress', '100%'],
+      fTot ? ['Total', `${fmtNumber(fTot)} frames`] : null,
+    ].filter(Boolean));
   } else if (t.progressPct != null) {
     bar.value = t.progressPct;
-    const rem = fTot != null && fCur != null ? ` · ${fmtNumber(Math.max(0, fTot - fCur))} left` : '';
-    pctSub.textContent = `${t.progressPct}% complete${rem} · Stage: ${t.stage || job.status}`;
+    const rem = fTot != null && fCur != null ? fmtNumber(Math.max(0, fTot - fCur)) : null;
+    pctSub.innerHTML = renderKvChips([
+      ['Progress', `${t.progressPct}%`],
+      rem != null ? ['Remaining', `${rem} frames`] : null,
+      ['Stage', t.stage || job.status],
+    ].filter(Boolean));
   } else {
     bar.value = job.status === 'rendering' ? 1 : 0;
-    pctSub.textContent = `Stage: ${t.stage || job.status} (awaiting frame 1)`;
+    pctSub.innerHTML = renderKvChips([['Stage', t.stage || job.status]]);
   }
 
   // 2. Throughput & Speed
@@ -413,30 +447,35 @@ function renderInspectorDetails(job) {
     fpsEl.textContent = '—';
   }
 
-  const speedParts = [];
-  if (t.encodeFps) speedParts.push(`encode ${t.encodeFps} fps`);
-  if (t.encodeSpeed) speedParts.push(`${t.encodeSpeed} realtime`);
-  speedEl.textContent = speedParts.join(' · ') || 'Waiting for encoder metrics';
+  const speedChips = [];
+  if (t.encodeFps) speedChips.push(['Encode', `${t.encodeFps} fps`]);
+  if (t.encodeSpeed) speedChips.push(['Speed', t.encodeSpeed]);
+  speedEl.innerHTML = speedChips.length ? renderKvChips(speedChips) : 'Waiting for encoder metrics';
 
   // 3. Video Stream & Codec
   const streamEl = document.getElementById('telStream');
   const bitrateEl = document.getElementById('telBitrate');
   if (primaryMedia?.width && primaryMedia?.height) {
     const aspect = fmtAspect(primaryMedia.width, primaryMedia.height);
-    streamEl.textContent = `${primaryMedia.width}×${primaryMedia.height}${aspect ? ` (${aspect})` : ''} @ ${primaryMedia.fps || '?'} fps`;
+    streamEl.textContent = `${primaryMedia.width}×${primaryMedia.height}${aspect ? ` (${aspect})` : ''}`;
   } else {
     streamEl.textContent = t.inputSpec || '—';
   }
-  const brParts = [];
-  if (primaryMedia?.videoCodec || t.encoder) brParts.push(primaryMedia?.videoCodec || t.encoder);
-  if (primaryMedia?.durationSec) brParts.push(`${primaryMedia.durationSec}s`);
-  if (primaryMedia?.bitrateKbps) brParts.push(`${fmtNumber(primaryMedia.bitrateKbps)} kbps`);
-  else if (t.bitrate) brParts.push(t.bitrate);
-  bitrateEl.textContent = brParts.join(' · ') || '—';
+  const brChips = [];
+  if (primaryMedia?.fps) brChips.push(['FPS', primaryMedia.fps]);
+  if (primaryMedia?.videoCodec || t.encoder) brChips.push(['Codec', primaryMedia?.videoCodec || t.encoder]);
+  if (primaryMedia?.durationSec) brChips.push(['Length', `${primaryMedia.durationSec}s`]);
+  if (primaryMedia?.bitrateKbps) brChips.push(['Bitrate', `${fmtNumber(primaryMedia.bitrateKbps)} kbps`]);
+  else if (t.bitrate) brChips.push(['Bitrate', t.bitrate]);
+  bitrateEl.innerHTML = brChips.length ? renderKvChips(brChips) : '—';
 
   // 4. ETA & Exit
   const etaEl = document.getElementById('telEta');
   const attEl = document.getElementById('telAttempts');
+  const attChips = [
+    ['Try', `${job.attempts || 1}/${1 + (job.maxRetries ?? 1)}`],
+    ['Type', job.type],
+  ];
   if (job.status === 'completed') {
     etaEl.textContent = `Done (${fmtDurationDates(job.startedAt, job.finishedAt)})`;
     etaEl.className = 'tel-val ok tabular';
@@ -447,69 +486,77 @@ function renderInspectorDetails(job) {
     const finishClock = fmtClock(Date.now() + t.etaSec * 1000);
     etaEl.textContent = `~${fmtDurationMs(t.etaSec * 1000)} left`;
     etaEl.className = 'tel-val accent tabular';
-    attEl.textContent = `Est. finish ${finishClock} · Attempt ${job.attempts || 1}/${1 + (job.maxRetries ?? 1)}`;
+    attChips.unshift(['Est. Finish', finishClock]);
   } else {
     etaEl.textContent = `Elapsed ${fmtDurationDates(job.startedAt, null)}`;
     etaEl.className = 'tel-val tabular';
   }
-  if (job.status !== 'rendering' || t.etaSec == null) {
-    attEl.textContent = `Attempt ${job.attempts || 1} of ${1 + (job.maxRetries ?? 1)} · Type: ${job.type}`;
-  }
+  attEl.innerHTML = renderKvChips(attChips);
 
   // 5. Full Structured Spec Table
   document.getElementById('specRenderer').textContent =
     t.renderer || 'Headless Chrome / FFmpeg (GT 710 ANGLE host)';
-  document.getElementById('specCmd').textContent =
-    `${job.cmd || '(default)'}${job.outputFile ? `  ->  ${job.outputFile}` : ''}`;
+  document.getElementById('specCmd').innerHTML = renderKvChips([
+    ['Command', job.cmd || '(default)'],
+    job.outputFile ? ['Target', job.outputFile] : null,
+  ].filter(Boolean));
 
-  const archParts = [];
-  if (t.archiveName) archParts.push(t.archiveName);
-  if (t.archiveSizeBytes != null) archParts.push(fmtBytes(t.archiveSizeBytes));
-  if (job.inputFiles?.length) archParts.push(`inputs: ${job.inputFiles.join(', ')}`);
-  if (job.outputs?.length) archParts.push(`${job.outputs.length} output(s)`);
-  document.getElementById('specArchive').textContent = archParts.join(' · ') || 'No archive uploaded';
+  const archChips = [];
+  if (t.archiveName) archChips.push(['Archive', t.archiveName]);
+  if (t.archiveSizeBytes != null) archChips.push(['Upload', fmtBytes(t.archiveSizeBytes)]);
+  if (job.inputFiles?.length) archChips.push(['Inputs', job.inputFiles.join(', ')]);
+  if (job.outputs?.length) archChips.push(['Outputs', `${job.outputs.length} file(s)`]);
+  document.getElementById('specArchive').innerHTML = archChips.length
+    ? renderKvChips(archChips)
+    : 'No archive uploaded';
 
-  const codecParts = [];
-  if (primaryMedia?.videoCodec || t.encoder) codecParts.push(primaryMedia?.videoCodec || t.encoder);
-  if (primaryMedia?.profile || t.codecProfile) codecParts.push(primaryMedia?.profile || t.codecProfile);
-  if (primaryMedia?.pixFmt || t.pixFmt) codecParts.push(primaryMedia?.pixFmt || t.pixFmt);
-  if (t.quantizer) codecParts.push(t.quantizer);
+  const codecChips = [];
+  if (primaryMedia?.videoCodec || t.encoder) codecChips.push(['Video', primaryMedia?.videoCodec || t.encoder]);
+  if (primaryMedia?.profile || t.codecProfile) codecChips.push(['Profile', primaryMedia?.profile || t.codecProfile]);
+  if (primaryMedia?.pixFmt || t.pixFmt) codecChips.push(['Pixel', primaryMedia?.pixFmt || t.pixFmt]);
+  if (t.quantizer) codecChips.push(['Quality', t.quantizer]);
   if (primaryMedia?.audioCodec) {
-    const khz = primaryMedia.audioSampleRate ? ` ${(primaryMedia.audioSampleRate / 1000).toFixed(1)}kHz` : '';
-    const ch = primaryMedia.audioChannels ? ` ${primaryMedia.audioChannels}ch` : '';
-    codecParts.push(`Audio: ${primaryMedia.audioCodec}${khz}${ch}`);
+    const khz = primaryMedia.audioSampleRate ? `${(primaryMedia.audioSampleRate / 1000).toFixed(1)}kHz` : '';
+    const ch = primaryMedia.audioChannels ? `${primaryMedia.audioChannels}ch` : '';
+    codecChips.push(['Audio', [primaryMedia.audioCodec, khz, ch].filter(Boolean).join(' ')]);
   } else if (t.audioSpec) {
-    codecParts.push(`Audio: ${t.audioSpec}`);
+    codecChips.push(['Audio', t.audioSpec]);
   }
-  document.getElementById('specCodec').textContent = codecParts.join(' · ') || '—';
+  document.getElementById('specCodec').innerHTML = renderKvChips(codecChips);
 
   if (t.npmCacheHit === true) {
-    document.getElementById('specCache').textContent = `HIT — reused node_modules (${t.npmCacheKey || 'cached'})`;
+    document.getElementById('specCache').innerHTML = renderKvChips([
+      ['Status', 'HIT (reused)'],
+      ['Key', t.npmCacheKey || 'cached'],
+    ]);
   } else if (t.npmCacheHit === false) {
-    document.getElementById('specCache').textContent = `MISS — fresh install cached (${t.npmCacheKey || 'new'})`;
+    document.getElementById('specCache').innerHTML = renderKvChips([
+      ['Status', 'MISS (installed & cached)'],
+      ['Key', t.npmCacheKey || 'new'],
+    ]);
   } else {
     document.getElementById('specCache').textContent = 'Not required (no package.json)';
   }
 
-  const timingParts = [];
-  if (t.queueWaitMs != null) timingParts.push(`Queue ${fmtDurationMs(t.queueWaitMs)}`);
-  if (t.prepDurationMs != null) timingParts.push(`Prep ${fmtDurationMs(t.prepDurationMs)}`);
-  if (t.renderDurationMs != null) timingParts.push(`Render ${fmtDurationMs(t.renderDurationMs)}`);
-  if (t.totalDurationMs != null) timingParts.push(`Total ${fmtDurationMs(t.totalDurationMs)}`);
-  else if (job.startedAt) timingParts.push(`Elapsed ${fmtDurationDates(job.startedAt, job.finishedAt)}`);
-  document.getElementById('specTiming').textContent = timingParts.join(' · ') || '—';
+  const timingChips = [];
+  if (t.queueWaitMs != null) timingChips.push(['Queue', fmtDurationMs(t.queueWaitMs)]);
+  if (t.prepDurationMs != null) timingChips.push(['Prep', fmtDurationMs(t.prepDurationMs)]);
+  if (t.renderDurationMs != null) timingChips.push(['Render', fmtDurationMs(t.renderDurationMs)]);
+  if (t.totalDurationMs != null) timingChips.push(['Total', fmtDurationMs(t.totalDurationMs)]);
+  else if (job.startedAt) timingChips.push(['Elapsed', fmtDurationDates(job.startedAt, job.finishedAt)]);
+  document.getElementById('specTiming').innerHTML = renderKvChips(timingChips);
 
-  const tsParts = [];
-  if (job.createdAt) tsParts.push(`Queued ${fmtClock(job.createdAt)}`);
-  if (job.startedAt) tsParts.push(`Started ${fmtClock(job.startedAt)}`);
-  if (job.finishedAt) tsParts.push(`Finished ${fmtClock(job.finishedAt)}`);
-  document.getElementById('specTimestamps').textContent = tsParts.join(' · ') || '—';
+  const tsChips = [];
+  if (job.createdAt) tsChips.push(['Queued', fmtClock(job.createdAt)]);
+  if (job.startedAt) tsChips.push(['Started', fmtClock(job.startedAt)]);
+  if (job.finishedAt) tsChips.push(['Finished', fmtClock(job.finishedAt)]);
+  document.getElementById('specTimestamps').innerHTML = renderKvChips(tsChips);
 
-  const encParts = [];
-  if (t.encodedSizeKB != null) encParts.push(`${(t.encodedSizeKB / 1024).toFixed(2)} MiB`);
-  if (t.encodedTime) encParts.push(`media time ${t.encodedTime}`);
-  if (t.bitrate) encParts.push(t.bitrate);
-  document.getElementById('specEncoded').textContent = encParts.join(' · ') || '—';
+  const encChips = [];
+  if (t.encodedSizeKB != null) encChips.push(['Buffer', `${(t.encodedSizeKB / 1024).toFixed(2)} MiB`]);
+  if (t.encodedTime) encChips.push(['Media Time', t.encodedTime]);
+  if (t.bitrate) encChips.push(['Bitrate', t.bitrate]);
+  document.getElementById('specEncoded').innerHTML = renderKvChips(encChips);
 
   const errBanner = document.getElementById('inspErrorBanner');
   if (job.error) {
@@ -573,22 +620,33 @@ function showInspectorOutputs(job) {
 
   specsEl.innerHTML = job.outputs.map((o) => {
     const m = o.media;
-    const details = m
+    const chips = m
       ? [
-          m.width && m.height ? `${m.width}×${m.height} (${fmtAspect(m.width, m.height)})` : null,
-          m.totalFrames ? `${fmtNumber(m.totalFrames)} frames` : null,
-          m.fps ? `${m.fps} fps` : null,
-          m.durationSec ? `${m.durationSec}s` : null,
-          m.videoCodec ? `${m.videoCodec}${m.profile ? ` ${m.profile}` : ''}${m.pixFmt ? ` · ${m.pixFmt}` : ''}` : null,
-          m.audioCodec ? `${m.audioCodec}${m.audioSampleRate ? ` ${(m.audioSampleRate / 1000).toFixed(1)}kHz` : ''}${m.audioChannels ? ` ${m.audioChannels}ch` : ''}` : null,
-          m.bitrateKbps ? `${fmtNumber(m.bitrateKbps)} kbps` : null,
-          fmtBytes(o.size),
-        ].filter(Boolean).join(' · ')
-      : fmtBytes(o.size);
+          m.width && m.height ? ['Res', `${m.width}×${m.height} (${fmtAspect(m.width, m.height)})`] : null,
+          m.totalFrames ? ['Frames', fmtNumber(m.totalFrames)] : null,
+          m.fps ? ['FPS', m.fps] : null,
+          m.durationSec ? ['Duration', `${m.durationSec}s`] : null,
+          m.videoCodec ? ['Video', [m.videoCodec, m.profile, m.pixFmt].filter(Boolean).join(' ')] : null,
+          m.audioCodec
+            ? [
+                'Audio',
+                [
+                  m.audioCodec,
+                  m.audioSampleRate ? `${(m.audioSampleRate / 1000).toFixed(1)}kHz` : '',
+                  m.audioChannels ? `${m.audioChannels}ch` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+              ]
+            : null,
+          m.bitrateKbps ? ['Bitrate', `${fmtNumber(m.bitrateKbps)} kbps`] : null,
+          ['Size', fmtBytes(o.size)],
+        ].filter(Boolean)
+      : [['Size', fmtBytes(o.size)]];
     return `
       <div class="output-spec-item">
         <div class="output-spec-name">${escapeHtml(o.name)}</div>
-        <div class="output-spec-meta">${escapeHtml(details)}</div>
+        <div class="output-spec-meta">${renderKvChips(chips)}</div>
       </div>
     `;
   }).join('');
