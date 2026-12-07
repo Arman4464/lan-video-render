@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 const execFileAsync = promisify(execFile);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.gif']);
+const SHEET_RE = /^(?:contact_sheet|sheet)\.(?:jpg|jpeg|png|webp)$/i;
 const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 4, retryDelay: 120 };
 
 function createDefaultTelemetry(extras = {}) {
@@ -21,9 +22,13 @@ function createDefaultTelemetry(extras = {}) {
     encodeFps: null,
     encodeSpeed: null,
     bitrate: null,
+    quantizer: null,
+    codecProfile: null,
+    pixFmt: null,
     encodedTime: null,
     encodedSizeKB: null,
     inputSpec: null,
+    audioSpec: null,
     encoder: null,
     etaSec: null,
     npmCacheHit: null,
@@ -93,8 +98,12 @@ export class RenderRunner extends EventEmitter {
     this.activeProcesses = new Map();
     this.runningCount = 0;
     this._telemetryTimers = new Map();
+    this._logBuffers = new Map();
+    this._logFlushTimers = new Map();
+    this._npmCacheStats = null;
 
     this._loadJobs();
+    this._refreshNpmCacheStats();
   }
 
   _loadJobs() {
@@ -157,6 +166,7 @@ export class RenderRunner extends EventEmitter {
   }
 
   _removeJobFiles(job) {
+    this._flushLog(job.id);
     if (job.jobRoot) {
       try {
         fs.rmSync(job.jobRoot, RM_RETRY_OPTS);
@@ -186,20 +196,26 @@ export class RenderRunner extends EventEmitter {
     return set;
   }
 
-  getNpmCacheStats() {
+  _refreshNpmCacheStats() {
     if (!fs.existsSync(this.npmCacheDir)) {
-      return { entries: 0, totalBytes: 0, totalMB: 0 };
+      this._npmCacheStats = { entries: 0, totalBytes: 0, totalMB: 0 };
+      return this._npmCacheStats;
     }
     const entries = fs.readdirSync(this.npmCacheDir, { withFileTypes: true }).filter((e) => e.isDirectory());
     let totalBytes = 0;
     for (const e of entries) {
       totalBytes += dirSizeBytes(path.join(this.npmCacheDir, e.name));
     }
-    return {
+    this._npmCacheStats = {
       entries: entries.length,
       totalBytes,
       totalMB: +(totalBytes / (1024 * 1024)).toFixed(1),
     };
+    return this._npmCacheStats;
+  }
+
+  getNpmCacheStats() {
+    return this._npmCacheStats || this._refreshNpmCacheStats();
   }
 
   resetNpmCache() {
@@ -208,7 +224,7 @@ export class RenderRunner extends EventEmitter {
       err.statusCode = 409;
       throw err;
     }
-    const before = this.getNpmCacheStats();
+    const before = this._refreshNpmCacheStats();
     if (fs.existsSync(this.npmCacheDir)) {
       for (const entry of fs.readdirSync(this.npmCacheDir, { withFileTypes: true })) {
         fs.rmSync(path.join(this.npmCacheDir, entry.name), RM_RETRY_OPTS);
@@ -219,7 +235,7 @@ export class RenderRunner extends EventEmitter {
       removedEntries: before.entries,
       freedBytes: before.totalBytes,
       freedMB: before.totalMB,
-      npmCache: this.getNpmCacheStats(),
+      npmCache: this._refreshNpmCacheStats(),
     };
   }
 
@@ -328,7 +344,9 @@ export class RenderRunner extends EventEmitter {
 
   readLogs(id, offset = 0) {
     const job = this.jobs.get(id);
-    if (!job || !fs.existsSync(job.logPath)) return null;
+    if (!job) return null;
+    this._flushLog(id);
+    if (!fs.existsSync(job.logPath)) return null;
     const stat = fs.statSync(job.logPath);
     if (offset >= stat.size) {
       return { text: '', nextOffset: stat.size, status: job.status };
@@ -341,9 +359,33 @@ export class RenderRunner extends EventEmitter {
     return { text: buf.toString('utf8'), nextOffset: stat.size, status: job.status };
   }
 
+  _flushLog(jobId) {
+    const timer = this._logFlushTimers.get(jobId);
+    if (timer) {
+      clearTimeout(timer);
+      this._logFlushTimers.delete(jobId);
+    }
+    const buf = this._logBuffers.get(jobId);
+    if (!buf) return;
+    this._logBuffers.delete(jobId);
+    const job = this.jobs.get(jobId);
+    if (job && fs.existsSync(path.dirname(job.logPath))) {
+      try {
+        fs.appendFileSync(job.logPath, buf);
+      } catch {
+        // ignore if job directory deleted
+      }
+    }
+  }
+
   _log(job, line) {
     const text = line.endsWith('\n') ? line : `${line}\n`;
-    fs.appendFileSync(job.logPath, text);
+    const prev = this._logBuffers.get(job.id) || '';
+    this._logBuffers.set(job.id, prev + text);
+    if (!this._logFlushTimers.has(job.id)) {
+      const t = setTimeout(() => this._flushLog(job.id), 100);
+      this._logFlushTimers.set(job.id, t);
+    }
     this.emit(`log:${job.id}`, text);
   }
 
@@ -376,22 +418,32 @@ export class RenderRunner extends EventEmitter {
     }
   }
 
-  _parseTelemetryChunk(job, rawText, renderStartMs) {
+  _parseTelemetryChunk(job, rawText, renderStartMs, perfState) {
     if (!job.telemetry) job.telemetry = createDefaultTelemetry();
     const t = job.telemetry;
     let changed = false;
 
-    const lines = rawText.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
-    for (const line of lines) {
+    const lines = rawText.split(/\r?\n|\r/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+
       const renMatch = line.match(/^Renderer:\s*(.+)$/i);
       if (renMatch) {
         t.renderer = renMatch[1].trim();
         changed = true;
       }
 
-      const streamMatch = line.match(/Stream #\d+:\d+:\s*Video:.*?(\d{3,5}x\d{3,5}).*?([\d.]+)\s*fps/i);
+      const streamMatch = line.match(/Stream #\d+:\d+(?:\[[^\]]+\])?(?:\([^)]*\))?:\s*Video:.*?(\d{3,5}x\d{3,5}).*?([\d.]+)\s*fps/i);
       if (streamMatch) {
         t.inputSpec = `${streamMatch[1]} @ ${streamMatch[2]} fps`;
+        changed = true;
+      }
+
+      const audioMatch = line.match(/Stream #\d+:\d+(?:\[[^\]]+\])?(?:\([^)]*\))?:\s*Audio:\s*([^,\s]+).*?(\d+)\s*Hz,\s*([^,\s]+)/i);
+      if (audioMatch) {
+        const khz = +(Number(audioMatch[2]) / 1000).toFixed(1);
+        t.audioSpec = `${audioMatch[1]} ${khz}kHz ${audioMatch[3]}`;
         changed = true;
       }
 
@@ -401,28 +453,67 @@ export class RenderRunner extends EventEmitter {
         changed = true;
       }
 
-      // e.g. "frame 59/1424 (4.2%, 4.4 fps, elapsed 13.7s)"
-      const frameScriptMatch = line.match(/frame\s+(\d+)\s*\/\s*(\d+)\s*\(\s*([\d.]+)%\s*(?:,\s*([\d.]+)\s*fps)?/i);
-      if (frameScriptMatch) {
-        t.frameCurrent = Number(frameScriptMatch[1]);
-        t.frameTotal = Number(frameScriptMatch[2]);
-        t.progressPct = +Math.min(100, Number(frameScriptMatch[3])).toFixed(1);
-        if (frameScriptMatch[4]) t.renderFps = Number(frameScriptMatch[4]);
-        if (t.stage !== 'rendering') t.stage = 'rendering';
+      const profileMatch = line.match(/profile\s+([A-Za-z0-9 ]+,\s*level\s*[\d.]+),\s*([^,\s]+)/i);
+      if (profileMatch) {
+        t.codecProfile = profileMatch[1].trim();
+        t.pixFmt = profileMatch[2].trim();
         changed = true;
       }
 
-      // Remotion progress: "Rendered 120/900" or "Encoding video 45/900"
-      const remotionMatch = line.match(/(Rendered|Encoding(?:\s+video|\s+frames)?)\s+(\d+)\s*\/\s*(\d+)/i);
-      if (remotionMatch) {
-        const cur = Number(remotionMatch[2]);
-        const tot = Number(remotionMatch[3]);
-        if (tot > 0) {
-          t.frameCurrent = cur;
-          t.frameTotal = tot;
-          t.progressPct = +Math.min(100, (cur / tot) * 100).toFixed(1);
-          t.stage = /encoding/i.test(remotionMatch[1]) ? 'encoding' : 'rendering';
-          changed = true;
+      const crfMatch = line.match(/\bcrf=([\d.]+)/i);
+      if (crfMatch) {
+        t.quantizer = `crf ${crfMatch[1]}`;
+        changed = true;
+      }
+
+      // e.g. "frame 59/1424 (4.2%, 4.4 fps, elapsed 13.7s)"
+      const frameScriptMatch = line.match(/frame\s+(\d+)\s*\/\s*(\d+)\s*\(\s*([\d.]+)%\s*(?:,\s*([\d.]+)\s*fps)?/i);
+      if (frameScriptMatch) {
+        const cur = Number(frameScriptMatch[1]);
+        const tot = Number(frameScriptMatch[2]);
+        t.frameCurrent = cur;
+        t.frameTotal = tot;
+        t.progressPct = +Math.min(100, Number(frameScriptMatch[3])).toFixed(1);
+        if (frameScriptMatch[4]) t.renderFps = Number(frameScriptMatch[4]);
+        t.stage = 'rendering';
+        changed = true;
+      } else {
+        // Generic frame progress:
+        // "Rendered frame 1 / 1881", "Rendered 120/900", "Encoding video 45/900", "Frame 12 of 900", "120 / 900 frames"
+        const genFrameMatch =
+          line.match(/^(?:Rendered|Encoding(?:\s+video|\s+frames)?|Rendering|Exported|Capturing)?\s*(?:frame|frames)?\s*#?\s*(\d+)\s*(?:\/|of)\s*(\d+)(?:\s*frames?)?/i);
+        if (genFrameMatch) {
+          const cur = Number(genFrameMatch[1]);
+          const tot = Number(genFrameMatch[2]);
+          if (tot > 0 && cur <= tot) {
+            t.frameCurrent = cur;
+            t.frameTotal = tot;
+            t.progressPct = +Math.min(100, (cur / tot) * 100).toFixed(1);
+            if (/encoding/i.test(line)) {
+              t.stage = 'encoding';
+            } else {
+              t.stage = 'rendering';
+              // Compute moving render FPS when script doesn't print FPS directly
+              const now = Date.now();
+              if (perfState && cur > 0) {
+                if (perfState.lastFrame != null && cur > perfState.lastFrame && now > perfState.lastTs) {
+                  const dt = (now - perfState.lastTs) / 1000;
+                  if (dt >= 0.25) {
+                    t.renderFps = +((cur - perfState.lastFrame) / dt).toFixed(2);
+                    perfState.lastFrame = cur;
+                    perfState.lastTs = now;
+                  }
+                } else {
+                  if (renderStartMs && now > renderStartMs + 500) {
+                    t.renderFps = +(cur / ((now - renderStartMs) / 1000)).toFixed(2);
+                  }
+                  perfState.lastFrame = cur;
+                  perfState.lastTs = now;
+                }
+              }
+            }
+            changed = true;
+          }
         }
       }
 
@@ -433,30 +524,38 @@ export class RenderRunner extends EventEmitter {
         if (pctMatch[2] && pctMatch[3]) {
           t.etaSec = Math.max(0, Math.round(Number(pctMatch[3]) - Number(pctMatch[2])));
         }
-        if (t.stage !== 'rendering') t.stage = 'rendering';
+        t.stage = 'rendering';
         changed = true;
       }
 
-      // Muxing detection
-      if (/Output #0,\s*mp4,\s*to\s*'.*final/i.test(line) || /Stream mapping:[\s\S]*copy/i.test(line)) {
-        if (t.frameTotal && t.frameCurrent >= t.frameTotal - 1) {
+      // Muxing / Contact sheet stage detection
+      if (/Output #0,\s*mp4,\s*to\s*'.*final/i.test(line)) {
+        if (t.frameTotal && t.frameCurrent != null && t.frameCurrent >= t.frameTotal - 2) {
           t.stage = 'muxing';
           changed = true;
         }
+      } else if (/Output #0,\s*image2,\s*to\s*'.*(?:contact_sheet|sheet)/i.test(line)) {
+        t.stage = 'muxing';
+        changed = true;
       }
 
       // FFmpeg progress line: "frame=  148 fps=4.0 q=23.0 size= 3584KiB time=00:00:04.86 bitrate=6033.0kbits/s speed=0.132x"
       const ffMatch = line.match(
-        /frame=\s*(\d+)\s+fps=\s*([\d.]+).*?size=\s*(\d+)\s*KiB.*?time=\s*([0-9:.]+|N\/A)\s+bitrate=\s*([\S]+)\s+speed=\s*([\S]+)/i
+        /frame=\s*(\d+)\s+fps=\s*([\d.]+)\s+q=\s*([-\d.]+).*?(?:L?size=\s*(\d+)\s*KiB).*?time=\s*([0-9:.]+|N\/A)\s+bitrate=\s*([\S]+)\s+speed=\s*([\S]+)/i
       );
       if (ffMatch) {
         const ffFrame = Number(ffMatch[1]);
         const ffFps = Number(ffMatch[2]);
-        t.encodeFps = Number.isFinite(ffFps) ? ffFps : t.encodeFps;
-        t.encodedSizeKB = Number(ffMatch[3]);
-        t.encodedTime = ffMatch[4] === 'N/A' ? null : ffMatch[4];
-        t.bitrate = ffMatch[5] === 'N/A' ? null : ffMatch[5];
-        t.encodeSpeed = ffMatch[6] === 'N/A' ? null : ffMatch[6];
+        const ffQ = Number(ffMatch[3]);
+        t.encodeFps = Number.isFinite(ffFps) && ffFps > 0 ? ffFps : t.encodeFps;
+        if (Number.isFinite(ffQ) && ffQ >= 0 && !t.quantizer) {
+          t.quantizer = `q ${ffQ}`;
+        }
+        t.encodedSizeKB = Number(ffMatch[4]);
+        t.encodedTime = ffMatch[5] === 'N/A' ? null : ffMatch[5];
+        t.bitrate = ffMatch[6] === 'N/A' ? null : ffMatch[6];
+        t.encodeSpeed = ffMatch[7] === 'N/A' ? null : ffMatch[7];
+        // Only let FFmpeg frame= drive frameCurrent when no render-script frameTotal is active
         if (!t.frameTotal && ffFrame > 0) {
           t.frameCurrent = ffFrame;
         }
@@ -469,11 +568,13 @@ export class RenderRunner extends EventEmitter {
 
     if (changed) {
       if (t.frameTotal && t.frameCurrent !== null && t.frameTotal > t.frameCurrent) {
-        const fps = t.renderFps || t.encodeFps;
+        const fps = t.renderFps || t.encodeFps || (renderStartMs && t.frameCurrent > 0
+          ? t.frameCurrent / Math.max(0.5, (Date.now() - renderStartMs) / 1000)
+          : null);
         if (fps && fps > 0) {
           t.etaSec = Math.max(0, Math.round((t.frameTotal - t.frameCurrent) / fps));
         }
-      } else if (t.progressPct && t.progressPct > 2 && t.progressPct < 100 && renderStartMs) {
+      } else if (t.progressPct && t.progressPct > 1 && t.progressPct < 100 && renderStartMs) {
         const elapsedSec = (Date.now() - renderStartMs) / 1000;
         t.etaSec = Math.max(0, Math.round((elapsedSec * (100 - t.progressPct)) / t.progressPct));
       } else if (t.progressPct >= 100) {
@@ -516,6 +617,7 @@ export class RenderRunner extends EventEmitter {
         totalFrames,
         durationSec,
         videoCodec: v?.codec_name || null,
+        profile: v?.profile || null,
         pixFmt: v?.pix_fmt || null,
         bitrateKbps: format.bit_rate ? Math.round(Number(format.bit_rate) / 1000) : null,
         audioCodec: a?.codec_name || null,
@@ -537,6 +639,7 @@ export class RenderRunner extends EventEmitter {
       job.finishedAt = new Date().toISOString();
       this._setStage(job, 'cancelled');
       this._log(job, '[lan-render] Job cancelled while queued.');
+      this._flushLog(id);
       this._saveJobs();
       this.emit(`status:${job.id}`, job.status);
       return this.sanitizeJob(job);
@@ -709,6 +812,7 @@ export class RenderRunner extends EventEmitter {
       fs.renameSync(nmPath, cachedNm);
       fs.symlinkSync(cachedNm, nmPath, process.platform === 'win32' ? 'junction' : 'dir');
       this._log(job, `[lan-render] Cached node_modules under ${hash}`);
+      this._refreshNpmCacheStats();
     }
   }
 
@@ -771,6 +875,7 @@ export class RenderRunner extends EventEmitter {
     const hints = this.capabilities?.renderHints || {};
     const hasNvenc = Boolean(this.capabilities?.tools?.ffmpeg?.nvenc);
     const chromiumFlags = (hints.chromiumFlags || []).join(' ');
+    const perfState = { lastFrame: null, lastTs: Date.now() };
 
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, {
@@ -795,7 +900,7 @@ export class RenderRunner extends EventEmitter {
       const handleChunk = (d) => {
         const text = d.toString('utf8');
         this._log(job, text);
-        this._parseTelemetryChunk(job, text, renderStartMs);
+        this._parseTelemetryChunk(job, text, renderStartMs, perfState);
       };
 
       child.stdout?.on('data', handleChunk);
@@ -823,8 +928,8 @@ export class RenderRunner extends EventEmitter {
       }
     }
 
-    // 2. Scan workDir for newly created video files
-    const workVideos = [];
+    // 2. Scan workDir for newly created video files & QA contact sheets
+    const workFiles = [];
     const scanWork = (dir) => {
       if (!fs.existsSync(dir)) return;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -834,15 +939,15 @@ export class RenderRunner extends EventEmitter {
         else if (entry.isFile()) {
           const ext = path.extname(entry.name).toLowerCase();
           const stat = fs.statSync(full);
-          if (VIDEO_EXTS.has(ext) && stat.mtimeMs >= startTimeMs - 2000 && stat.size > 0) {
-            workVideos.push({ full, name: entry.name, size: stat.size });
+          if ((VIDEO_EXTS.has(ext) || SHEET_RE.test(entry.name)) && stat.mtimeMs >= startTimeMs - 2000 && stat.size > 0) {
+            workFiles.push({ full, name: entry.name, size: stat.size });
           }
         }
       }
     };
     scanWork(job.workDir);
 
-    for (const v of workVideos) {
+    for (const v of workFiles) {
       const dest = path.join(job.outputDir, v.name);
       fs.copyFileSync(v.full, dest);
     }
@@ -915,16 +1020,21 @@ export class RenderRunner extends EventEmitter {
         job.telemetry.progressPct = 100;
         job.telemetry.etaSec = 0;
         job.telemetry.totalDurationMs = Date.now() - startTimeMs;
-        const primaryMedia = job.outputs[0]?.media;
-        if (primaryMedia?.totalFrames && !job.telemetry.frameTotal) {
-          job.telemetry.frameTotal = primaryMedia.totalFrames;
-          job.telemetry.frameCurrent = primaryMedia.totalFrames;
+        const primaryOutput = job.outputs.find((o) => o.media?.width) || job.outputs[0];
+        const primaryMedia = primaryOutput?.media;
+        if (primaryMedia?.totalFrames) {
+          if (!job.telemetry.frameTotal) job.telemetry.frameTotal = primaryMedia.totalFrames;
+          job.telemetry.frameCurrent = job.telemetry.frameTotal;
         }
         if (primaryMedia?.width && primaryMedia?.height && !job.telemetry.inputSpec) {
           job.telemetry.inputSpec = `${primaryMedia.width}x${primaryMedia.height} @ ${primaryMedia.fps || '?'} fps`;
         }
         if (primaryMedia?.videoCodec && !job.telemetry.encoder) {
           job.telemetry.encoder = primaryMedia.videoCodec;
+        }
+        if (primaryMedia?.audioCodec && !job.telemetry.audioSpec) {
+          const khz = primaryMedia.audioSampleRate ? ` ${(primaryMedia.audioSampleRate / 1000).toFixed(1)}kHz` : '';
+          job.telemetry.audioSpec = `${primaryMedia.audioCodec}${khz}`;
         }
         this._setStage(job, 'completed');
         this._log(
@@ -966,6 +1076,7 @@ export class RenderRunner extends EventEmitter {
     }
 
     if (!shouldRetry) {
+      this._flushLog(job.id);
       this._saveJobs();
       this._emitTelemetry(job, true);
       this.emit(`status:${job.id}`, job.status);

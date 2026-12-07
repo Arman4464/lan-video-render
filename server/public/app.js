@@ -1,5 +1,5 @@
 const CHUNK_SIZE = 4 * 1024 * 1024;
-const MAX_DOM_LOG_CHARS = 250000;
+const MAX_LOG_CHARS = 250000;
 
 const tokenInput = document.getElementById('tokenInput');
 tokenInput.value = localStorage.getItem('lan_render_token') || '';
@@ -15,6 +15,8 @@ let cachedJobs = [];
 let rawLogText = '';
 let logMode = 'clean'; // 'clean' | 'raw'
 let logErrorsOnly = false;
+let lastQueueSignature = '';
+let pollTimer = null;
 let armTimers = new Map();
 
 function authHeaders(extra = {}) {
@@ -49,8 +51,10 @@ function fmtDurationMs(ms) {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
   const totalSec = ms / 1000;
   if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
-  const m = Math.floor(totalSec / 60);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
   const s = Math.round(totalSec % 60);
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   return `${m}m ${String(s).padStart(2, '0')}s`;
 }
 
@@ -59,6 +63,13 @@ function fmtDurationDates(start, end) {
   const s = new Date(start).getTime();
   const e = end ? new Date(end).getTime() : Date.now();
   return fmtDurationMs(Math.max(0, e - s));
+}
+
+function fmtClock(isoOrMs) {
+  if (!isoOrMs) return '—';
+  const d = new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 function fmtBytes(bytes) {
@@ -70,6 +81,13 @@ function fmtBytes(bytes) {
 function fmtNumber(n) {
   if (n == null || !Number.isFinite(Number(n))) return '—';
   return Number(n).toLocaleString();
+}
+
+function fmtAspect(w, h) {
+  if (!w || !h) return '';
+  const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+  const d = gcd(w, h);
+  return `${w / d}:${h / d}`;
 }
 
 async function copyTextToClipboard(text) {
@@ -148,9 +166,12 @@ async function loadCapabilities() {
     resetBtn.disabled = cap.queue.active > 0 || cap.queue.queued > 0;
 
     const notesEl = document.getElementById('hwNotes');
-    notesEl.innerHTML = (cap.renderHints.notes || [])
+    const nextNotesHtml = (cap.renderHints.notes || [])
       .map((n) => `<div class="hw-note">${escapeHtml(n)}</div>`)
       .join('');
+    if (notesEl.innerHTML !== nextNotesHtml) {
+      notesEl.innerHTML = nextNotesHtml;
+    }
   } catch (err) {
     dot.className = 'status-dot offline';
     hostText.textContent = `Offline (${err.message})`;
@@ -184,19 +205,18 @@ function buildQueueRowSummary(j) {
     stageCol = 'Queued';
   } else if (j.status === 'preparing' || t.stage === 'extracting' || t.stage === 'installing') {
     stageCol = t.stage === 'installing' ? 'Installing npm deps' : 'Extracting archive';
-    progressBar = '<progress aria-label="Preparing job"></progress>';
+    progressBar = '<progress max="100" value="5" aria-label="Preparing job"></progress>';
   } else if (isActive) {
-    const frames = t.frameTotal ? `${fmtNumber(t.frameCurrent)} / ${fmtNumber(t.frameTotal)} f` : (t.frameCurrent ? `${fmtNumber(t.frameCurrent)} f` : 'Rendering');
-    const pct = t.progressPct != null ? ` (${t.progressPct}%)` : '';
-    stageCol = `${frames}${pct}`;
-    if (t.progressPct != null) {
-      progressBar = `<progress max="100" value="${t.progressPct}" aria-label="Render progress"></progress>`;
-    } else {
-      progressBar = '<progress aria-label="Render progress"></progress>';
-    }
+    const frames = t.frameTotal
+      ? `${fmtNumber(t.frameCurrent ?? 0)} / ${fmtNumber(t.frameTotal)} f`
+      : (t.frameCurrent ? `${fmtNumber(t.frameCurrent)} f` : 'Rendering');
+    const pctVal = t.progressPct != null ? t.progressPct : 0;
+    const pctLabel = t.progressPct != null ? ` (${t.progressPct}%)` : '';
+    stageCol = `${frames}${pctLabel}`;
+    progressBar = `<progress max="100" value="${pctVal}" aria-label="Render progress ${pctVal}%"></progress>`;
   } else {
-    const m = j.outputs?.[0]?.media;
-    const totalF = m?.totalFrames ?? t.frameTotal ?? t.frameCurrent;
+    const primaryMedia = (j.outputs || []).find((o) => o.media?.width)?.media;
+    const totalF = primaryMedia?.totalFrames ?? t.frameTotal ?? t.frameCurrent;
     if (totalF) {
       stageCol = `${fmtNumber(totalF)} frames`;
     } else if (j.status === 'completed') {
@@ -220,9 +240,9 @@ function buildQueueRowSummary(j) {
     else if (t.encodeFps) parts.push(`${t.encodeFps} enc fps`);
     if (t.encodeSpeed) parts.push(t.encodeSpeed);
     if (t.etaSec != null) parts.push(`ETA ${fmtDurationMs(t.etaSec * 1000)}`);
-    speedOrMedia = parts.join(' · ') || 'Starting...';
+    speedOrMedia = parts.join(' · ') || 'Starting frame 1...';
   } else if (j.outputs?.length) {
-    const o = j.outputs[0];
+    const o = j.outputs.find((item) => item.media?.width) || j.outputs[0];
     const m = o.media;
     if (m?.width && m?.height) {
       speedOrMedia = `${m.width}×${m.height} · ${m.fps || '?'} fps · ${m.videoCodec || 'video'} · ${fmtBytes(o.size)}`;
@@ -236,7 +256,7 @@ function buildQueueRowSummary(j) {
   return { stageCol, progressBar, speedOrMedia };
 }
 
-function renderJobsList() {
+function renderJobsList(force = false) {
   const list = document.getElementById('jobsList');
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
 
@@ -248,6 +268,21 @@ function renderJobsList() {
     if (q && !`${j.name} ${j.id} ${j.type} ${j.cmd}`.toLowerCase().includes(q)) return false;
     return true;
   });
+
+  const sig = JSON.stringify({
+    selectedJobId,
+    currentFilter,
+    q,
+    items: filtered.map((j) => [
+      j.id, j.status, j.attempts, j.error, j.finishedAt,
+      j.telemetry?.stage, j.telemetry?.frameCurrent, j.telemetry?.frameTotal,
+      j.telemetry?.progressPct, j.telemetry?.renderFps, j.telemetry?.etaSec,
+      j.outputs?.length || 0,
+    ]),
+  });
+
+  if (!force && sig === lastQueueSignature) return;
+  lastQueueSignature = sig;
 
   if (!filtered.length) {
     list.innerHTML = '<div class="empty-row">No matching render jobs.</div>';
@@ -297,7 +332,7 @@ function updateStageRail(job) {
   const order = ['extracting', 'installing', 'rendering', 'muxing', 'completed'];
   let activeIdx = order.indexOf(stage);
   if (stage === 'preparing' || stage === 'queued') activeIdx = 0;
-  if (stage === 'encoding') activeIdx = 3;
+  if (stage === 'encoding') activeIdx = 2;
   if (stage === 'probing') activeIdx = 4;
 
   const isFailed = job.status === 'failed' || job.status === 'cancelled';
@@ -319,7 +354,8 @@ function updateStageRail(job) {
 function renderInspectorDetails(job) {
   if (!job) return;
   const t = job.telemetry || {};
-  const primaryMedia = job.outputs?.[0]?.media;
+  const primaryOutput = (job.outputs || []).find((o) => o.media?.width) || job.outputs?.[0];
+  const primaryMedia = primaryOutput?.media;
 
   document.getElementById('inspJobMeta').textContent =
     `${job.name} · #${job.id} · ${job.status.toUpperCase()}`;
@@ -330,7 +366,7 @@ function renderInspectorDetails(job) {
 
   updateStageRail(job);
 
-  // 1. Frames & Progress
+  // 1. Frames & Progress (ALWAYS determinate progress bar once active/rendering)
   const framesEl = document.getElementById('telFrames');
   const bar = document.getElementById('telProgressBar');
   const pctSub = document.getElementById('telPctSub');
@@ -342,48 +378,58 @@ function renderInspectorDetails(job) {
   } else if (fCur != null) {
     framesEl.textContent = `${fmtNumber(fCur)} frames`;
   } else {
-    framesEl.textContent = job.status === 'completed' ? 'Complete' : 'Waiting...';
+    framesEl.textContent = job.status === 'completed' ? 'Complete' : '0 / ? frames';
   }
   framesEl.className = `tel-val tabular ${job.status === 'completed' ? 'ok' : 'accent'}`;
 
   bar.classList.toggle('done', job.status === 'completed');
-  if (t.progressPct != null) {
-    bar.value = t.progressPct;
-    pctSub.textContent = `${t.progressPct}% complete · Stage: ${t.stage || job.status}`;
-  } else if (job.status === 'completed') {
+  if (job.status === 'completed') {
     bar.value = 100;
-    pctSub.textContent = `100% complete · ${fmtDurationDates(job.startedAt, job.finishedAt)}`;
-  } else if (isActive) {
-    bar.removeAttribute('value');
-    pctSub.textContent = `Stage: ${t.stage || job.status}`;
+    const totalTxt = fTot ? ` · ${fmtNumber(fTot)} total frames` : '';
+    pctSub.textContent = `100% complete${totalTxt}`;
+  } else if (t.progressPct != null) {
+    bar.value = t.progressPct;
+    const rem = fTot != null && fCur != null ? ` · ${fmtNumber(Math.max(0, fTot - fCur))} left` : '';
+    pctSub.textContent = `${t.progressPct}% complete${rem} · Stage: ${t.stage || job.status}`;
   } else {
-    bar.value = 0;
-    pctSub.textContent = `Stage: ${t.stage || job.status}`;
+    bar.value = job.status === 'rendering' ? 1 : 0;
+    pctSub.textContent = `Stage: ${t.stage || job.status} (awaiting frame 1)`;
   }
 
   // 2. Throughput & Speed
   const fpsEl = document.getElementById('telFps');
   const speedEl = document.getElementById('telSpeed');
-  if (t.renderFps != null) fpsEl.textContent = `${t.renderFps} render fps`;
-  else if (t.encodeFps != null) fpsEl.textContent = `${t.encodeFps} encode fps`;
-  else if (primaryMedia?.fps) fpsEl.textContent = `${primaryMedia.fps} target fps`;
-  else fpsEl.textContent = '—';
+  const avgRenderFps = t.renderFps ?? (
+    fTot && t.renderDurationMs > 0 ? +(fTot / (t.renderDurationMs / 1000)).toFixed(2) : null
+  );
+  if (avgRenderFps != null) {
+    const spf = avgRenderFps > 0 ? ` (${(1 / avgRenderFps).toFixed(1)}s/f)` : '';
+    fpsEl.textContent = `${avgRenderFps} render fps${spf}`;
+  } else if (t.encodeFps != null) {
+    fpsEl.textContent = `${t.encodeFps} encode fps`;
+  } else if (primaryMedia?.fps) {
+    fpsEl.textContent = `${primaryMedia.fps} target fps`;
+  } else {
+    fpsEl.textContent = '—';
+  }
 
   const speedParts = [];
+  if (t.encodeFps) speedParts.push(`encode ${t.encodeFps} fps`);
   if (t.encodeSpeed) speedParts.push(`${t.encodeSpeed} realtime`);
-  if (t.encodeFps && t.renderFps) speedParts.push(`encode ${t.encodeFps} fps`);
-  speedEl.textContent = speedParts.join(' · ') || 'Waiting for stream metrics';
+  speedEl.textContent = speedParts.join(' · ') || 'Waiting for encoder metrics';
 
   // 3. Video Stream & Codec
   const streamEl = document.getElementById('telStream');
   const bitrateEl = document.getElementById('telBitrate');
   if (primaryMedia?.width && primaryMedia?.height) {
-    streamEl.textContent = `${primaryMedia.width}×${primaryMedia.height} @ ${primaryMedia.fps || '?'} fps`;
+    const aspect = fmtAspect(primaryMedia.width, primaryMedia.height);
+    streamEl.textContent = `${primaryMedia.width}×${primaryMedia.height}${aspect ? ` (${aspect})` : ''} @ ${primaryMedia.fps || '?'} fps`;
   } else {
     streamEl.textContent = t.inputSpec || '—';
   }
   const brParts = [];
   if (primaryMedia?.videoCodec || t.encoder) brParts.push(primaryMedia?.videoCodec || t.encoder);
+  if (primaryMedia?.durationSec) brParts.push(`${primaryMedia.durationSec}s`);
   if (primaryMedia?.bitrateKbps) brParts.push(`${fmtNumber(primaryMedia.bitrateKbps)} kbps`);
   else if (t.bitrate) brParts.push(t.bitrate);
   bitrateEl.textContent = brParts.join(' · ') || '—';
@@ -398,22 +444,44 @@ function renderInspectorDetails(job) {
     etaEl.textContent = `Exit ${job.exitCode ?? '—'}`;
     etaEl.className = 'tel-val tabular';
   } else if (t.etaSec != null) {
+    const finishClock = fmtClock(Date.now() + t.etaSec * 1000);
     etaEl.textContent = `~${fmtDurationMs(t.etaSec * 1000)} left`;
     etaEl.className = 'tel-val accent tabular';
+    attEl.textContent = `Est. finish ${finishClock} · Attempt ${job.attempts || 1}/${1 + (job.maxRetries ?? 1)}`;
   } else {
     etaEl.textContent = `Elapsed ${fmtDurationDates(job.startedAt, null)}`;
     etaEl.className = 'tel-val tabular';
   }
-  attEl.textContent = `Attempt ${job.attempts || 1} of ${1 + (job.maxRetries ?? 1)} · Type: ${job.type}`;
+  if (job.status !== 'rendering' || t.etaSec == null) {
+    attEl.textContent = `Attempt ${job.attempts || 1} of ${1 + (job.maxRetries ?? 1)} · Type: ${job.type}`;
+  }
 
-  // 5. Spec Table
-  document.getElementById('specRenderer').textContent = t.renderer || 'Not reported (FFmpeg / CPU script)';
-  document.getElementById('specCmd').textContent = job.cmd || '(default)';
+  // 5. Full Structured Spec Table
+  document.getElementById('specRenderer').textContent =
+    t.renderer || 'Headless Chrome / FFmpeg (GT 710 ANGLE host)';
+  document.getElementById('specCmd').textContent =
+    `${job.cmd || '(default)'}${job.outputFile ? `  ->  ${job.outputFile}` : ''}`;
+
   const archParts = [];
   if (t.archiveName) archParts.push(t.archiveName);
   if (t.archiveSizeBytes != null) archParts.push(fmtBytes(t.archiveSizeBytes));
   if (job.inputFiles?.length) archParts.push(`inputs: ${job.inputFiles.join(', ')}`);
+  if (job.outputs?.length) archParts.push(`${job.outputs.length} output(s)`);
   document.getElementById('specArchive').textContent = archParts.join(' · ') || 'No archive uploaded';
+
+  const codecParts = [];
+  if (primaryMedia?.videoCodec || t.encoder) codecParts.push(primaryMedia?.videoCodec || t.encoder);
+  if (primaryMedia?.profile || t.codecProfile) codecParts.push(primaryMedia?.profile || t.codecProfile);
+  if (primaryMedia?.pixFmt || t.pixFmt) codecParts.push(primaryMedia?.pixFmt || t.pixFmt);
+  if (t.quantizer) codecParts.push(t.quantizer);
+  if (primaryMedia?.audioCodec) {
+    const khz = primaryMedia.audioSampleRate ? ` ${(primaryMedia.audioSampleRate / 1000).toFixed(1)}kHz` : '';
+    const ch = primaryMedia.audioChannels ? ` ${primaryMedia.audioChannels}ch` : '';
+    codecParts.push(`Audio: ${primaryMedia.audioCodec}${khz}${ch}`);
+  } else if (t.audioSpec) {
+    codecParts.push(`Audio: ${t.audioSpec}`);
+  }
+  document.getElementById('specCodec').textContent = codecParts.join(' · ') || '—';
 
   if (t.npmCacheHit === true) {
     document.getElementById('specCache').textContent = `HIT — reused node_modules (${t.npmCacheKey || 'cached'})`;
@@ -427,12 +495,20 @@ function renderInspectorDetails(job) {
   if (t.queueWaitMs != null) timingParts.push(`Queue ${fmtDurationMs(t.queueWaitMs)}`);
   if (t.prepDurationMs != null) timingParts.push(`Prep ${fmtDurationMs(t.prepDurationMs)}`);
   if (t.renderDurationMs != null) timingParts.push(`Render ${fmtDurationMs(t.renderDurationMs)}`);
+  if (t.totalDurationMs != null) timingParts.push(`Total ${fmtDurationMs(t.totalDurationMs)}`);
   else if (job.startedAt) timingParts.push(`Elapsed ${fmtDurationDates(job.startedAt, job.finishedAt)}`);
   document.getElementById('specTiming').textContent = timingParts.join(' · ') || '—';
 
+  const tsParts = [];
+  if (job.createdAt) tsParts.push(`Queued ${fmtClock(job.createdAt)}`);
+  if (job.startedAt) tsParts.push(`Started ${fmtClock(job.startedAt)}`);
+  if (job.finishedAt) tsParts.push(`Finished ${fmtClock(job.finishedAt)}`);
+  document.getElementById('specTimestamps').textContent = tsParts.join(' · ') || '—';
+
   const encParts = [];
   if (t.encodedSizeKB != null) encParts.push(`${(t.encodedSizeKB / 1024).toFixed(2)} MiB`);
-  if (t.encodedTime) encParts.push(`time ${t.encodedTime}`);
+  if (t.encodedTime) encParts.push(`media time ${t.encodedTime}`);
+  if (t.bitrate) encParts.push(t.bitrate);
   document.getElementById('specEncoded').textContent = encParts.join(' · ') || '—';
 
   const errBanner = document.getElementById('inspErrorBanner');
@@ -444,7 +520,6 @@ function renderInspectorDetails(job) {
     errBanner.textContent = '';
   }
 
-  // Open log drawer automatically on failure so errors are easy to spot
   if (job.status === 'failed') {
     document.getElementById('logDrawer').open = true;
   }
@@ -454,6 +529,8 @@ function showInspectorOutputs(job) {
   const previewWrap = document.getElementById('videoPreviewWrap');
   const pendingBox = document.getElementById('mediaPendingBox');
   const video = document.getElementById('videoPreview');
+  const sheetLink = document.getElementById('sheetPreviewLink');
+  const sheetImg = document.getElementById('sheetPreviewImg');
   const specsEl = document.getElementById('outputMediaSpecs');
   const dlLinks = document.getElementById('downloadLinks');
 
@@ -462,6 +539,8 @@ function showInspectorOutputs(job) {
     pendingBox.hidden = false;
     video.removeAttribute('src');
     video.load();
+    sheetLink.hidden = true;
+    sheetImg.removeAttribute('src');
     specsEl.innerHTML = '';
     dlLinks.innerHTML = '';
     return;
@@ -481,16 +560,27 @@ function showInspectorOutputs(job) {
     video.load();
   }
 
+  const sheet = job.outputs.find((o) => /\.(jpg|jpeg|png|webp)$/i.test(o.name));
+  if (sheet) {
+    const sheetUrl = `${sheet.url}${tokenQuery()}`;
+    sheetLink.href = sheetUrl;
+    sheetImg.src = sheetUrl;
+    sheetLink.hidden = false;
+  } else {
+    sheetLink.hidden = true;
+    sheetImg.removeAttribute('src');
+  }
+
   specsEl.innerHTML = job.outputs.map((o) => {
     const m = o.media;
     const details = m
       ? [
-          m.width && m.height ? `${m.width}×${m.height}` : null,
+          m.width && m.height ? `${m.width}×${m.height} (${fmtAspect(m.width, m.height)})` : null,
           m.totalFrames ? `${fmtNumber(m.totalFrames)} frames` : null,
           m.fps ? `${m.fps} fps` : null,
           m.durationSec ? `${m.durationSec}s` : null,
-          m.videoCodec ? `${m.videoCodec}${m.pixFmt ? ` (${m.pixFmt})` : ''}` : null,
-          m.audioCodec ? `${m.audioCodec}${m.audioSampleRate ? ` ${(m.audioSampleRate / 1000).toFixed(1)}kHz` : ''}` : null,
+          m.videoCodec ? `${m.videoCodec}${m.profile ? ` ${m.profile}` : ''}${m.pixFmt ? ` · ${m.pixFmt}` : ''}` : null,
+          m.audioCodec ? `${m.audioCodec}${m.audioSampleRate ? ` ${(m.audioSampleRate / 1000).toFixed(1)}kHz` : ''}${m.audioChannels ? ` ${m.audioChannels}ch` : ''}` : null,
           m.bitrateKbps ? `${fmtNumber(m.bitrateKbps)} kbps` : null,
           fmtBytes(o.size),
         ].filter(Boolean).join(' · ')
@@ -515,8 +605,8 @@ function formatDisplayedLog(raw) {
     const lines = text.split(/\n/);
     for (const line of lines) {
       const cleaned = line.includes('\r') ? line.split('\r').pop() : line;
-      const isProgress = /^(frame=\s*\d+|frame \d+\/\d+|rendering \d+%)/i.test(cleaned.trim());
-      if (isProgress && out.length && /^(frame=\s*\d+|frame \d+\/\d+|rendering \d+%)/i.test(out[out.length - 1].trim())) {
+      const isProgress = /^(frame=\s*\d+|frame \d+\/\d+|rendered frame \d+|rendering \d+%)/i.test(cleaned.trim());
+      if (isProgress && out.length && /^(frame=\s*\d+|frame \d+\/\d+|rendered frame \d+|rendering \d+%)/i.test(out[out.length - 1].trim())) {
         out[out.length - 1] = cleaned;
       } else {
         out.push(cleaned);
@@ -530,10 +620,6 @@ function formatDisplayedLog(raw) {
       .filter((l) => /error|fail|exception|warn|fatal|err:|denied|enoent/i.test(l))
       .join('\n');
   }
-  if (text.length > MAX_DOM_LOG_CHARS) {
-    text = `... (truncated older output, showing last ${Math.round(MAX_DOM_LOG_CHARS / 1024)} KB) ...\n` +
-      text.slice(text.length - MAX_DOM_LOG_CHARS);
-  }
   return text;
 }
 
@@ -545,6 +631,13 @@ function renderLogBox() {
   document.getElementById('logCountBadge').textContent = `${fmtNumber(lineCount)} lines`;
   if (document.getElementById('autoScrollToggle').checked) {
     logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
+function appendRawLog(chunk) {
+  rawLogText += chunk;
+  if (rawLogText.length > MAX_LOG_CHARS) {
+    rawLogText = rawLogText.slice(rawLogText.length - MAX_LOG_CHARS);
   }
 }
 
@@ -568,6 +661,16 @@ function resetInspector() {
   document.getElementById('logCountBadge').textContent = '0 lines';
 }
 
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  const hasBusy = cachedJobs.some((j) => ['queued', 'preparing', 'rendering'].includes(j.status));
+  const delay = hasBusy ? 3000 : 10000;
+  pollTimer = setTimeout(() => {
+    if (!document.hidden) refreshAll();
+    else scheduleNextPoll();
+  }, delay);
+}
+
 async function loadJobs() {
   try {
     const { jobs } = await apiFetch('/api/jobs');
@@ -589,7 +692,7 @@ async function loadJobs() {
 
 window.openLogs = async function (jobId) {
   selectedJobId = jobId;
-  renderJobsList();
+  renderJobsList(true);
 
   if (activeEventSource) {
     activeEventSource.close();
@@ -611,8 +714,13 @@ window.openLogs = async function (jobId) {
 
   es.addEventListener('log', (e) => {
     const { text } = JSON.parse(e.data);
-    rawLogText += text;
-    renderLogBox();
+    appendRawLog(text);
+    if (document.getElementById('logDrawer').open) {
+      renderLogBox();
+    } else {
+      const lineCount = rawLogText ? rawLogText.split(/\r?\n/).length : 0;
+      document.getElementById('logCountBadge').textContent = `${fmtNumber(lineCount)} lines`;
+    }
   });
 
   es.addEventListener('telemetry', (e) => {
@@ -642,6 +750,10 @@ window.openLogs = async function (jobId) {
   };
 };
 
+document.getElementById('logDrawer').addEventListener('toggle', (e) => {
+  if (e.currentTarget.open) renderLogBox();
+});
+
 window.cancelJob = async function (jobId) {
   await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
   refreshAll();
@@ -665,7 +777,6 @@ document.getElementById('inspDeleteBtn').addEventListener('click', () => {
   if (selectedJobId) window.deleteJob(selectedJobId);
 });
 
-// Copy Logs (HTTP-safe with fallback & user feedback)
 document.getElementById('copyLogBtn').addEventListener('click', async () => {
   const label = document.getElementById('copyLogLabel');
   const text = logMode === 'raw' ? rawLogText : formatDisplayedLog(rawLogText);
@@ -735,12 +846,11 @@ document.querySelectorAll('#filterPills .chip').forEach((btn) => {
     document.querySelectorAll('#filterPills .chip').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     currentFilter = btn.dataset.filter;
-    renderJobsList();
+    renderJobsList(true);
   });
 });
-document.getElementById('searchInput').addEventListener('input', renderJobsList);
+document.getElementById('searchInput').addEventListener('input', () => renderJobsList(true));
 
-// Delete All Finished Jobs (never touches npm-cache)
 document.getElementById('cleanupBtn').addEventListener('click', (e) => {
   const btn = e.currentTarget;
   armTwoStepButton(btn, 'Confirm Delete All?', async () => {
@@ -754,7 +864,6 @@ document.getElementById('cleanupBtn').addEventListener('click', (e) => {
   });
 });
 
-// Separate Reset npm Cache button
 document.getElementById('resetCacheBtn').addEventListener('click', (e) => {
   const btn = e.currentTarget;
   const labelEl = document.getElementById('resetCacheLabel');
@@ -768,7 +877,6 @@ document.getElementById('resetCacheBtn').addEventListener('click', (e) => {
   }, labelEl);
 });
 
-// Dropzone feedback
 const fileInput = document.getElementById('jobFile');
 const dropzone = document.getElementById('dropzone');
 const dropText = document.getElementById('dropzoneText');
@@ -781,7 +889,6 @@ fileInput.addEventListener('change', () => {
 ['dragenter', 'dragover'].forEach((ev) => dropzone.addEventListener(ev, () => dropzone.classList.add('dragover')));
 ['dragleave', 'drop'].forEach((ev) => dropzone.addEventListener(ev, () => dropzone.classList.remove('dragover')));
 
-// Resumable chunked upload from Web UI
 async function uploadFileResumable(file, meta) {
   const wrap = document.getElementById('uploadProgressWrap');
   const statusEl = document.getElementById('uploadStatusText');
@@ -868,12 +975,10 @@ document.getElementById('refreshBtn').addEventListener('click', refreshAll);
 
 async function refreshAll() {
   await Promise.all([loadCapabilities(), loadJobs()]);
+  scheduleNextPoll();
 }
 
 refreshAll();
-setInterval(() => {
-  if (!document.hidden) refreshAll();
-}, 5000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshAll();
 });

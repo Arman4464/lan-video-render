@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LAN Render Farm — Swiss Timetable Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%239b2210'/%3E%3Cpolygon points='9,7 18,12 9,17' fill='%23f4e5cd'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -206,16 +207,22 @@
             <div class="spec-grid">
               <dl class="spec-table">
                 <div class="spec-row"><dt>WebGL / GPU Renderer</dt><dd id="specRenderer" class="tabular">—</dd></div>
-                <div class="spec-row"><dt>Command Executed</dt><dd id="specCmd" class="mono-dd">—</dd></div>
+                <div class="spec-row"><dt>Command & Target</dt><dd id="specCmd" class="mono-dd">—</dd></div>
                 <div class="spec-row"><dt>Archive & Inputs</dt><dd id="specArchive" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>Codec & Audio Stream</dt><dd id="specCodec" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>npm Cache</dt><dd id="specCache" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>Timing Breakdown</dt><dd id="specTiming" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>Timestamps</dt><dd id="specTimestamps" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>Encoded Buffer / Time</dt><dd id="specEncoded" class="tabular">—</dd></div>
               </dl>
 
               <!-- Inline Video Preview + Output Media Specs -->
               <div id="videoPreviewWrap" class="media-panel" hidden>
-                <video id="videoPreview" controls playsinline></video>
+                <video id="videoPreview" controls playsinline preload="metadata"></video>
+                <a id="sheetPreviewLink" class="sheet-preview" target="_blank" rel="noopener" hidden>
+                  <img id="sheetPreviewImg" alt="Render contact sheet preview" />
+                  <span>Open Contact Sheet</span>
+                </a>
                 <div id="outputMediaSpecs" class="output-specs"></div>
                 <div id="downloadLinks" class="download-links"></div>
               </div>

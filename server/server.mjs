@@ -127,7 +127,7 @@ function parseMultipart(req, boundary, destDir) {
   });
 }
 
-function serveFileWithRange(req, res, filePath, downloadName = null) {
+function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = false) {
   if (!fs.existsSync(filePath)) {
     sendJson(res, 404, { error: 'File not found' });
     return;
@@ -140,6 +140,18 @@ function serveFileWithRange(req, res, filePath, downloadName = null) {
     'Accept-Ranges': 'bytes',
     'Access-Control-Allow-Origin': '*',
   };
+  if (isStatic) {
+    const etag = `W/"${stat.size}-${Math.round(stat.mtimeMs)}"`;
+    headers.ETag = etag;
+    headers['Cache-Control'] = ext === '.woff2' || ext === '.png'
+      ? 'public, max-age=604800, immutable'
+      : 'no-cache';
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+  }
   if (downloadName) {
     headers['Content-Disposition'] = `attachment; filename="${downloadName}"`;
   }
@@ -160,13 +172,25 @@ function serveFileWithRange(req, res, filePath, downloadName = null) {
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Content-Length': end - start + 1,
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      const stream = fs.createReadStream(filePath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      stream.pipe(res);
       return;
     }
   }
 
   res.writeHead(200, { ...headers, 'Content-Length': stat.size });
-  fs.createReadStream(filePath).pipe(res);
+  const stream = fs.createReadStream(filePath);
+  res.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
+  stream.pipe(res);
 }
 
 async function main() {
@@ -586,7 +610,7 @@ async function main() {
       res.end('Not found');
       return;
     }
-    serveFileWithRange(req, res, targetPath);
+    serveFileWithRange(req, res, targetPath, null, true);
   });
 
   server.listen(PORT, HOST, () => {
