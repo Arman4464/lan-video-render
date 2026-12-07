@@ -219,6 +219,13 @@
               <!-- Inline Video Preview + Output Media Specs -->
               <div id="videoPreviewWrap" class="media-panel" hidden>
                 <video id="videoPreview" controls playsinline preload="metadata"></video>
+                <div class="preview-mode-bar">
+                  <div class="log-btn-group">
+                    <button type="button" class="chip active" id="previewOrigBtn">Original</button>
+                    <button type="button" class="chip" id="previewSmoothBtn">Smooth LAN Preview (720p)</button>
+                  </div>
+                  <span id="previewHint" class="preview-hint"></span>
+                </div>
                 <a id="sheetPreviewLink" class="sheet-preview" target="_blank" rel="noopener" hidden>
                   <img id="sheetPreviewImg" alt="Render contact sheet preview" />
                   <span>Open Contact Sheet</span>

@@ -18,6 +18,7 @@ let logErrorsOnly = false;
 let lastQueueSignature = '';
 let pollTimer = null;
 let armTimers = new Map();
+let currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
 
 function authHeaders(extra = {}) {
   const t = tokenInput.value.trim();
@@ -572,6 +573,37 @@ function renderInspectorDetails(job) {
   }
 }
 
+function setPreviewSource(jobId, outputObj, mode) {
+  const video = document.getElementById('videoPreview');
+  const origBtn = document.getElementById('previewOrigBtn');
+  const smoothBtn = document.getElementById('previewSmoothBtn');
+  const hint = document.getElementById('previewHint');
+
+  currentPreview.jobId = jobId;
+  currentPreview.fileName = outputObj.name;
+  currentPreview.mode = mode;
+  currentPreview.waits = 0;
+
+  origBtn.classList.toggle('active', mode === 'original');
+  smoothBtn.classList.toggle('active', mode === 'smooth');
+
+  const nextSrc = mode === 'smooth'
+    ? `/api/jobs/${encodeURIComponent(jobId)}/preview/${encodeURIComponent(outputObj.name)}${tokenQuery()}`
+    : `${outputObj.url}${tokenQuery()}`;
+
+  if (mode === 'smooth') {
+    hint.textContent = 'Streaming 720p faststart preview (downloads remain full quality)';
+  } else if (outputObj.media?.bitrateKbps > 15000) {
+    hint.textContent = `High bitrate (${(outputObj.media.bitrateKbps / 1000).toFixed(1)} Mbps) — switch to 720p if lagging`;
+  } else {
+    hint.textContent = '';
+  }
+
+  if (video.getAttribute('src') !== nextSrc) {
+    video.src = nextSrc;
+  }
+}
+
 function showInspectorOutputs(job) {
   const previewWrap = document.getElementById('videoPreviewWrap');
   const pendingBox = document.getElementById('mediaPendingBox');
@@ -586,6 +618,7 @@ function showInspectorOutputs(job) {
     pendingBox.hidden = false;
     video.removeAttribute('src');
     video.load();
+    currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
     sheetLink.hidden = true;
     sheetImg.removeAttribute('src');
     specsEl.innerHTML = '';
@@ -598,13 +631,14 @@ function showInspectorOutputs(job) {
 
   const mp4 = job.outputs.find((o) => /\.(mp4|webm|mov)$/i.test(o.name));
   if (mp4) {
-    const nextSrc = `${mp4.url}${tokenQuery()}`;
-    if (video.getAttribute('src') !== nextSrc) {
-      video.src = nextSrc;
-    }
+    const isSameFile = currentPreview.jobId === job.id && currentPreview.fileName === mp4.name;
+    const defaultMode = mp4.media?.bitrateKbps > 15000 ? 'smooth' : 'original';
+    const modeToUse = isSameFile ? currentPreview.mode : defaultMode;
+    setPreviewSource(job.id, mp4, modeToUse);
   } else {
     video.removeAttribute('src');
     video.load();
+    currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
   }
 
   const sheet = job.outputs.find((o) => /\.(jpg|jpeg|png|webp)$/i.test(o.name));
@@ -714,6 +748,7 @@ function resetInspector() {
   const video = document.getElementById('videoPreview');
   video.removeAttribute('src');
   video.load();
+  currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
   document.getElementById('videoPreviewWrap').hidden = true;
   document.getElementById('logOutput').textContent = 'Select a job to view logs.';
   document.getElementById('logCountBadge').textContent = '0 lines';
@@ -810,6 +845,34 @@ window.openLogs = async function (jobId) {
 
 document.getElementById('logDrawer').addEventListener('toggle', (e) => {
   if (e.currentTarget.open) renderLogBox();
+});
+
+document.getElementById('previewOrigBtn').addEventListener('click', () => {
+  if (!currentPreview.jobId) return;
+  const job = cachedJobs.find((j) => j.id === currentPreview.jobId);
+  const mp4 = job?.outputs?.find((o) => o.name === currentPreview.fileName);
+  if (mp4) setPreviewSource(job.id, mp4, 'original');
+});
+
+document.getElementById('previewSmoothBtn').addEventListener('click', () => {
+  if (!currentPreview.jobId) return;
+  const job = cachedJobs.find((j) => j.id === currentPreview.jobId);
+  const mp4 = job?.outputs?.find((o) => o.name === currentPreview.fileName);
+  if (mp4) {
+    document.getElementById('previewHint').textContent = 'Preparing 720p faststart preview...';
+    setPreviewSource(job.id, mp4, 'smooth');
+  }
+});
+
+document.getElementById('videoPreview').addEventListener('waiting', () => {
+  currentPreview.waits++;
+  if (currentPreview.mode === 'original' && currentPreview.waits >= 2) {
+    document.getElementById('previewHint').textContent = 'Buffering detected — click Smooth LAN Preview (720p)';
+  }
+});
+
+document.getElementById('videoPreview').addEventListener('error', () => {
+  document.getElementById('previewHint').textContent = 'Playback failed in browser — use Download button below';
 });
 
 window.cancelJob = async function (jobId) {

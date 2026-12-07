@@ -766,11 +766,12 @@ progress.meter {
 
 .media-panel {
   border: 1px solid var(--rule-strong);
-  background: rgba(226, 188, 136, 0.35);
+  background: #cfa774;
   padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  isolation: isolate;
 }
 
 .media-panel video {
@@ -778,6 +779,22 @@ progress.meter {
   max-height: 240px;
   background: #141518;
   display: block;
+  contain: layout paint;
+  transform: translateZ(0);
+}
+
+.preview-mode-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.preview-hint {
+  color: var(--ink-muted);
+  font-size: 12px;
 }
 
 .sheet-preview {

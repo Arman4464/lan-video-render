@@ -4,8 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { detectCapabilities } from './capabilities.mjs';
 import { RenderRunner } from './runner.mjs';
+
+const execFileAsync = promisify(execFile);
+const previewLocks = new Map();
+const MAX_INLINE_RANGE_BYTES = 4 * 1024 * 1024; // Cap open-ended <video> Range responses to 4 MB chunks
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -161,7 +167,10 @@ function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = 
     const match = range.match(/bytes=(\d+)-(\d*)/);
     if (match) {
       const start = Number(match[1]);
-      const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+      let end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+      if (!downloadName && !match[2]) {
+        end = Math.min(end, start + MAX_INLINE_RANGE_BYTES - 1);
+      }
       if (start >= stat.size || start > end) {
         res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
         res.end();
@@ -172,7 +181,7 @@ function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = 
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Content-Length': end - start + 1,
       });
-      const stream = fs.createReadStream(filePath, { start, end });
+      const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
       res.on('close', () => stream.destroy());
       stream.on('error', () => {
         if (!res.headersSent) res.writeHead(500);
@@ -592,6 +601,44 @@ async function main() {
             const filePath = path.join(rawJob.outputDir, fileName);
             const download = urlObj.searchParams.get('download') === '1' ? fileName : null;
             return serveFileWithRange(req, res, filePath, download);
+          }
+
+          if (req.method === 'GET' && sub.startsWith('preview/')) {
+            const rawJob = runner.getRawJob(jobId);
+            if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
+            const fileName = path.basename(decodeURIComponent(sub.slice('preview/'.length)));
+            const srcPath = path.join(rawJob.outputDir, fileName);
+            if (!fs.existsSync(srcPath)) return sendJson(res, 404, { error: 'Source file not found' });
+
+            const previewDir = path.join(rawJob.jobRoot, 'preview');
+            fs.mkdirSync(previewDir, { recursive: true });
+            const previewPath = path.join(previewDir, `${fileName}.preview.mp4`);
+
+            if (!fs.existsSync(previewPath)) {
+              let lock = previewLocks.get(previewPath);
+              if (!lock) {
+                lock = execFileAsync(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-i', srcPath,
+                    '-vf', "scale='min(720,iw)':-2",
+                    '-c:v', 'libx264',
+                    '-preset', 'veryfast',
+                    '-crf', '24',
+                    '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac',
+                    '-b:a', '128k',
+                    '-movflags', '+faststart',
+                    previewPath,
+                  ],
+                  { timeout: 180000, windowsHide: true, maxBuffer: 1024 * 1024 * 2 }
+                ).finally(() => previewLocks.delete(previewPath));
+                previewLocks.set(previewPath, lock);
+              }
+              await lock;
+            }
+            return serveFileWithRange(req, res, previewPath, null);
           }
         }
 
