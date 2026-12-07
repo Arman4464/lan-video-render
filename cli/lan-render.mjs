@@ -37,7 +37,13 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq !== -1) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const k = a.slice(2, eq);
+        const v = a.slice(eq + 1);
+        if (flags[k] !== undefined) {
+          flags[k] = Array.isArray(flags[k]) ? [...flags[k], v] : [flags[k], v];
+        } else {
+          flags[k] = v;
+        }
       } else {
         const k = a.slice(2);
         const next = argv[i + 1];
@@ -57,6 +63,20 @@ function parseArgs(argv) {
     }
   }
   return { command: positionals[0] || 'help', args: positionals.slice(1), flags };
+}
+
+function parseEnvFlags(rawEnv) {
+  if (!rawEnv) return {};
+  const list = Array.isArray(rawEnv) ? rawEnv : [rawEnv];
+  const env = {};
+  for (const item of list) {
+    const str = String(item);
+    const idx = str.indexOf('=');
+    if (idx > 0) {
+      env[str.slice(0, idx)] = str.slice(idx + 1);
+    }
+  }
+  return env;
 }
 
 function makeHeaders(cfg, extra = {}) {
@@ -135,7 +155,6 @@ async function downloadJobOutput(cfg, jobId, outPath) {
     try {
       const res = await fetch(`${cfg.url}/api/jobs/${encodeURIComponent(jobId)}/download`, { headers });
       if (res.status === 416) {
-        // Already complete
         break;
       }
       if (!res.ok) {
@@ -182,7 +201,7 @@ function packDirectory(dirPath, includeNodeModules = false) {
     throw new Error(`Directory not found: ${absDir}`);
   }
   const tmpTar = path.join(os.tmpdir(), `lan-render-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.tar.gz`);
-  const excludes = ['.git', '.cache', 'dist'];
+  const excludes = ['.git', '.cache', 'dist', 'out'];
   if (!includeNodeModules) excludes.push('node_modules');
 
   const tarArgs = ['-czf', tmpTar];
@@ -204,7 +223,7 @@ function computeUploadKey(filePath, meta) {
   fs.closeSync(fd);
   return crypto
     .createHash('sha256')
-    .update(`${meta.filename}|${stat.size}|${meta.cmd || ''}`)
+    .update(`${meta.filename}|${stat.size}|${Math.round(stat.mtimeMs)}|${meta.cmd || ''}`)
     .update(buf)
     .digest('hex')
     .slice(0, 24);
@@ -287,21 +306,80 @@ async function uploadArchiveAndCreateJob(cfg, filePath, meta, quiet = false) {
   return job;
 }
 
+function getCliSchema() {
+  return {
+    name: 'lan-render',
+    version: '1.1.0',
+    configPath: CONFIG_PATH,
+    recommendedAgentWorkflow: [
+      '1. Run `lan-render status --json` (or `lan-render doctor --json`) to confirm server reachability, encoder (`libx264` vs `h264_nvenc`), and GPU concurrency.',
+      '2. Submit project directory with `lan-render submit --dir <projectDir> --cmd "<cmd>" --out <local.mp4> --json` (or `--no-watch --json` for async).',
+      '3. Poll/inspect structured progress & ffprobe specs with `lan-render inspect <jobId> --json` (no need to parse raw logs).',
+      '4. Download finished output with `lan-render download <jobId> --out <local.mp4> --json`.',
+      '5. Delete completed job + uploaded archive with `lan-render delete <jobId> --json`, or bulk-clean finished jobs with `lan-render cleanup --json` (never deletes npm-cache).',
+    ],
+    workerEnvVarsInjectedOnServer: {
+      LAN_RENDER_WORKER: '1',
+      LAN_RENDER_OUTPUT_DIR: 'Absolute path to job output directory',
+      LAN_RENDER_ENCODER: 'libx264 or h264_nvenc',
+      LAN_RENDER_NVENC: '1 or 0',
+      LAN_RENDER_GL: 'angle (Windows) or egl (Linux)',
+      LAN_RENDER_CONCURRENCY: 'Recommended concurrency (1 on GT 710)',
+      CHROMIUM_FLAGS: 'ANGLE/D3D11 WebGL flags for low-VRAM GPUs',
+    },
+    commands: {
+      config: { usage: 'lan-render config --url <http://ip:8787> [--token <secret>] [--json]' },
+      status: { usage: 'lan-render status [--json]', description: 'Fetch host CPU/RAM/GPU/FFmpeg capabilities, queue, and npm-cache stats' },
+      doctor: { usage: 'lan-render doctor [--json]', description: 'Check local tar/node, config, and host server readiness' },
+      schema: { usage: 'lan-render schema [--json]', description: 'Print machine-readable CLI & worker contract for LLMs' },
+      submit: {
+        usage: 'lan-render submit --dir <dir> [--type node|remotion|ffmpeg|custom] [--cmd "<cmd>"] [--out <local.mp4>] [--output-file <remoteOut>] [--name <name>] [--retries <n>] [--env KEY=VAL] [--include-node-modules] [--no-watch] [--json]',
+      },
+      ffmpeg: { usage: 'lan-render ffmpeg --in <file1> [--in <file2>] --args "<ffmpeg args using {in0} {out}>" --out <local.mp4> [--retries <n>] [--json]' },
+      inspect: { usage: 'lan-render inspect <jobId> [--json]', description: 'Get structured job telemetry (frames, fps, speed, stage, eta, ffprobe media specs)' },
+      wait: { usage: 'lan-render wait <jobId> [--out <local.mp4>] [--quiet] [--json]', description: 'Wait for an existing job to finish and optionally download output' },
+      jobs: { usage: 'lan-render jobs [--json]' },
+      logs: { usage: 'lan-render logs <jobId> [--follow]' },
+      download: { usage: 'lan-render download <jobId> [--out <local.mp4>] [--json]' },
+      retry: { usage: 'lan-render retry <jobId> [--out <local.mp4>] [--no-watch] [--json]' },
+      cancel: { usage: 'lan-render cancel <jobId> [--json]' },
+      delete: { usage: 'lan-render delete <jobId> [--json]', description: 'Delete job directory, upload archive, and metadata (keeps npm-cache)' },
+      cleanup: { usage: 'lan-render cleanup [--json]', description: 'Delete all finished jobs and orphaned upload archives (keeps npm-cache)' },
+      'cache-reset': { usage: 'lan-render cache-reset [--json]', description: 'Reset server data/npm-cache (requires no active/queued jobs)' },
+    },
+  };
+}
+
 function printHelp() {
-  console.log(`lan-render - Resumable CLI for LAN Distributed Video Render Server
+  console.log(`lan-render - Resumable, LLM-ready CLI for LAN Distributed Video Render Server
 
 Usage:
-  lan-render config --url <http://ip:8787> [--token <secret>]
+  lan-render config --url <http://ip:8787> [--token <secret>] [--json]
   lan-render status [--json]
-  lan-render submit --dir <projectDir> [--type node|remotion|ffmpeg|custom] [--cmd "<cmd>"] [--out <local.mp4>] [--output-file <remoteOut>] [--name <name>] [--retries <n>] [--include-node-modules] [--no-watch] [--json]
+  lan-render doctor [--json]
+  lan-render schema [--json]
+  lan-render submit --dir <projectDir> [--type node|remotion|ffmpeg|custom] [--cmd "<cmd>"] [--out <local.mp4>] [--output-file <remoteOut>] [--name <name>] [--retries <n>] [--env KEY=VAL] [--include-node-modules] [--no-watch] [--json]
   lan-render ffmpeg --in <file1> [--in <file2>] --args "<ffmpeg args using {in0} {out}>" --out <local.mp4> [--retries <n>] [--json]
+  lan-render inspect <jobId> [--json]
+  lan-render wait <jobId> [--out <local.mp4>] [--quiet] [--json]
   lan-render retry <jobId> [--out <local.mp4>] [--no-watch] [--json]
   lan-render jobs [--json]
   lan-render logs <jobId> [--follow]
-  lan-render download <jobId> [--out <local.mp4>]
-  lan-render cancel <jobId>
+  lan-render download <jobId> [--out <local.mp4>] [--json]
+  lan-render cancel <jobId> [--json]
+  lan-render delete <jobId> [--json]
   lan-render cleanup [--json]
+  lan-render cache-reset [--json]
 `);
+}
+
+function checkTarAvailable() {
+  try {
+    const out = execFileSync('tar', ['--version'], { encoding: 'utf8', windowsHide: true });
+    return { ok: true, version: out.split(/\r?\n/)[0].trim() };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 }
 
 async function main() {
@@ -311,8 +389,17 @@ async function main() {
   if (flags.token) cfg.token = String(flags.token);
   const asJson = Boolean(flags.json);
 
+  if (command === 'schema') {
+    console.log(JSON.stringify(getCliSchema(), null, 2));
+    return;
+  }
+
   if (command === 'help' || command === '--help' || flags.help) {
-    printHelp();
+    if (asJson) {
+      console.log(JSON.stringify(getCliSchema(), null, 2));
+    } else {
+      printHelp();
+    }
     return;
   }
 
@@ -323,8 +410,61 @@ async function main() {
       token: flags.token !== undefined ? String(flags.token) : existing.token,
     };
     saveConfig(updated);
-    if (asJson) console.log(JSON.stringify({ ok: true, configPath: CONFIG_PATH, config: updated }));
+    if (asJson) console.log(JSON.stringify({ ok: true, configPath: CONFIG_PATH, config: updated }, null, 2));
     else console.log(`Saved config to ${CONFIG_PATH}: url=${updated.url}`);
+    return;
+  }
+
+  if (command === 'doctor') {
+    const tar = checkTarAvailable();
+    const configExists = fs.existsSync(CONFIG_PATH);
+    let server = null;
+    let serverError = null;
+    try {
+      server = await apiJson(cfg, '/api/capabilities');
+    } catch (err) {
+      serverError = err.message;
+    }
+    const ok = tar.ok && Boolean(server) && Boolean(server?.tools?.ffmpeg?.available);
+    const report = {
+      ok,
+      client: {
+        platform: `${os.platform()} ${os.arch()}`,
+        node: process.version,
+        tar,
+        configPath: CONFIG_PATH,
+        configExists,
+        targetUrl: cfg.url,
+        hasToken: Boolean(cfg.token),
+      },
+      server: server
+        ? {
+            reachable: true,
+            hostname: server.hostname,
+            gpus: server.gpus,
+            ffmpeg: server.tools?.ffmpeg,
+            renderHints: server.renderHints,
+            npmCache: server.npmCache,
+            queue: server.queue,
+          }
+        : { reachable: false, error: serverError },
+    };
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`Client Node: ${report.client.node} | tar: ${tar.ok ? tar.version : 'MISSING'}`);
+      console.log(`Target URL:  ${cfg.url} (config ${configExists ? 'saved' : 'default'})`);
+      if (server) {
+        console.log(`Server:      OK (${server.hostname}) | FFmpeg: ${server.tools.ffmpeg.available ? 'OK' : 'MISSING'}`);
+        console.log(`GPU/Encode:  ${server.gpus.map((g) => g.name).join(', ')} -> ${server.renderHints.recommendedEncoder}`);
+        if (server.npmCache) {
+          console.log(`npm Cache:   ${server.npmCache.entries} entries (${server.npmCache.totalMB} MB)`);
+        }
+      } else {
+        console.log(`Server:      UNREACHABLE (${serverError})`);
+      }
+    }
+    if (!ok) process.exitCode = 1;
     return;
   }
 
@@ -339,6 +479,9 @@ async function main() {
       console.log(`GPU:    ${cap.gpus.map((g) => g.name).join(', ') || 'None'}`);
       console.log(`Encode: ${cap.renderHints.recommendedEncoder} (NVENC: ${cap.tools.ffmpeg.nvenc ? 'Yes' : 'No'})`);
       console.log(`Queue:  ${cap.queue.active}/${cap.queue.maxConcurrent} active, ${cap.queue.queued} queued`);
+      if (cap.npmCache) {
+        console.log(`Cache:  ${cap.npmCache.entries} npm-cache entries (${cap.npmCache.totalMB} MB)`);
+      }
       for (const n of cap.renderHints.notes || []) console.log(`Note:   ${n}`);
     }
     return;
@@ -347,10 +490,41 @@ async function main() {
   if (command === 'jobs') {
     const { jobs } = await apiJson(cfg, '/api/jobs');
     if (asJson) {
-      console.log(JSON.stringify({ jobs }, null, 2));
+      console.log(JSON.stringify({ ok: true, jobs }, null, 2));
     } else {
       for (const j of jobs) {
-        console.log(`${j.id}  [${j.status}]  (try ${j.attempts || 1})  ${j.type}  ${j.name}`);
+        const t = j.telemetry || {};
+        const frameInfo = t.frameTotal ? `  ${t.frameCurrent ?? 0}/${t.frameTotal}f (${t.progressPct ?? 0}%)` : '';
+        console.log(`${j.id}  [${j.status}]${frameInfo}  (try ${j.attempts || 1})  ${j.type}  ${j.name}`);
+      }
+    }
+    return;
+  }
+
+  if (command === 'inspect') {
+    const jobId = args[0];
+    if (!jobId) throw new Error('Missing <jobId>');
+    const { job } = await apiJson(cfg, `/api/jobs/${encodeURIComponent(jobId)}`);
+    if (asJson) {
+      console.log(JSON.stringify({ ok: true, job }, null, 2));
+    } else {
+      const t = job.telemetry || {};
+      console.log(`Job:      ${job.name} (${job.id})`);
+      console.log(`Status:   ${job.status} | Stage: ${t.stage || job.status} | Attempt: ${job.attempts || 1}/${1 + (job.maxRetries ?? 1)}`);
+      console.log(`Command:  ${job.cmd || '(default)'}`);
+      if (t.frameTotal != null || t.frameCurrent != null) {
+        console.log(`Frames:   ${t.frameCurrent ?? '?'} / ${t.frameTotal ?? '?'} (${t.progressPct ?? '?'}%)`);
+      }
+      if (t.renderFps || t.encodeFps || t.encodeSpeed) {
+        console.log(`Speed:    render=${t.renderFps ?? '-'} fps | encode=${t.encodeFps ?? '-'} fps (${t.encodeSpeed ?? '-'})`);
+      }
+      if (t.renderer) console.log(`Renderer: ${t.renderer}`);
+      if (job.outputs?.length) {
+        for (const o of job.outputs) {
+          const m = o.media;
+          const spec = m ? `${m.width}x${m.height} ${m.totalFrames || '?'}f ${m.fps || '?'}fps ${m.videoCodec || ''}` : '';
+          console.log(`Output:   ${o.name} (${(o.size / (1024 * 1024)).toFixed(2)} MB) ${spec}`);
+        }
       }
     }
     return;
@@ -368,11 +542,31 @@ async function main() {
     return;
   }
 
+  if (command === 'wait') {
+    const jobId = args[0];
+    if (!jobId) throw new Error('Missing <jobId>');
+    const quiet = asJson || Boolean(flags.quiet);
+    const doneJob = await watchJob(cfg, jobId, quiet);
+    if (doneJob.status !== 'completed') {
+      if (asJson) console.log(JSON.stringify({ ok: false, job: doneJob }, null, 2));
+      else console.error(`Job ${doneJob.id} ended with status: ${doneJob.status} (${doneJob.error || ''})`);
+      process.exitCode = 1;
+      return;
+    }
+    let downloadedTo = null;
+    if (flags.out && doneJob.outputs?.length) {
+      downloadedTo = await downloadJobOutput(cfg, doneJob.id, flags.out);
+    }
+    if (asJson) console.log(JSON.stringify({ ok: true, job: doneJob, downloadedTo }, null, 2));
+    else if (downloadedTo) console.log(`\nSaved rendered video to: ${downloadedTo}`);
+    return;
+  }
+
   if (command === 'download') {
     const jobId = args[0];
     if (!jobId) throw new Error('Missing <jobId>');
     const saved = await downloadJobOutput(cfg, jobId, flags.out || '.');
-    if (asJson) console.log(JSON.stringify({ ok: true, path: saved }));
+    if (asJson) console.log(JSON.stringify({ ok: true, path: saved }, null, 2));
     else console.log(`Downloaded to ${saved}`);
     return;
   }
@@ -381,8 +575,17 @@ async function main() {
     const jobId = args[0];
     if (!jobId) throw new Error('Missing <jobId>');
     const { job } = await apiJson(cfg, `/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
-    if (asJson) console.log(JSON.stringify({ job }, null, 2));
+    if (asJson) console.log(JSON.stringify({ ok: true, job }, null, 2));
     else console.log(`Job ${job.id} status: ${job.status}`);
+    return;
+  }
+
+  if (command === 'delete') {
+    const jobId = args[0];
+    if (!jobId) throw new Error('Missing <jobId>');
+    const res = await apiJson(cfg, `/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+    if (asJson) console.log(JSON.stringify({ ok: true, deletedJobId: jobId, ...res }, null, 2));
+    else console.log(`Deleted job ${jobId} and its uploaded archive.`);
     return;
   }
 
@@ -391,7 +594,7 @@ async function main() {
     if (!jobId) throw new Error('Missing <jobId>');
     const { job } = await apiJson(cfg, `/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' });
     if (flags['no-watch']) {
-      if (asJson) console.log(JSON.stringify({ job }, null, 2));
+      if (asJson) console.log(JSON.stringify({ ok: true, job }, null, 2));
       else console.log(`Re-queued job ${job.id}`);
       return;
     }
@@ -418,7 +621,14 @@ async function main() {
       body: '{}',
     });
     if (asJson) console.log(JSON.stringify(res, null, 2));
-    else console.log(`Cleaned up ${res.removed} finished jobs and ${res.prunedUploads} stale uploads.`);
+    else console.log(`Deleted ${res.removed} finished jobs and ${res.prunedUploads} orphaned uploads (npm-cache kept).`);
+    return;
+  }
+
+  if (command === 'cache-reset') {
+    const res = await apiJson(cfg, '/api/cache/reset', { method: 'POST' });
+    if (asJson) console.log(JSON.stringify(res, null, 2));
+    else console.log(`Reset npm-cache: removed ${res.removedEntries} entries (${res.freedMB} MB freed).`);
     return;
   }
 
@@ -434,11 +644,12 @@ async function main() {
         type: flags.type || 'node',
         cmd: flags.cmd || '',
         outputFile: flags['output-file'] || (flags.out ? path.basename(flags.out) : null),
+        env: parseEnvFlags(flags.env),
         maxRetries: flags.retries !== undefined ? Number(flags.retries) : 1,
       }, asJson);
 
       if (flags['no-watch']) {
-        if (asJson) console.log(JSON.stringify({ job }, null, 2));
+        if (asJson) console.log(JSON.stringify({ ok: true, job }, null, 2));
         else console.log(`Queued job ${job.id}`);
         return;
       }
@@ -516,6 +727,11 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`Error: ${err.message}`);
+  const wantsJson = process.argv.includes('--json');
+  if (wantsJson) {
+    console.log(JSON.stringify({ ok: false, error: err.message, status: err.status || null }, null, 2));
+  } else {
+    console.error(`Error: ${err.message}`);
+  }
   process.exit(1);
 });

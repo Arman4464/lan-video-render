@@ -1,0 +1,17 @@
+{
+  "name": "LAN Render Farm — Swiss Timetable Broadsheet",
+  "mode": "operate",
+  "seed": "53ec2a3b6e0ff48a",
+  "tokens": {
+    "paper": "#c4945c",
+    "paperTexture": "/textures/newsprint-aged.png",
+    "ink": "#191008",
+    "inkMuted": "#382413",
+    "vermilion": "#9b2210",
+    "emerald": "#13542d",
+    "ochre": "#6b3806",
+    "crimson": "#8a1810",
+    "fontSans": "Archivo",
+    "fontMono": "JetBrains Mono"
+  }
+}

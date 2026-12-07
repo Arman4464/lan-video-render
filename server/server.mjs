@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +33,7 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
 };
 
 function sendJson(res, status, data) {
@@ -214,12 +216,28 @@ async function main() {
         if (req.method === 'GET' && pathname === '/api/capabilities') {
           sendJson(res, 200, {
             ...capabilities,
+            memory: {
+              ...capabilities.memory,
+              freeGB: +(os.freemem() / (1024 ** 3)).toFixed(2),
+            },
+            npmCache: runner.getNpmCacheStats(),
             queue: {
               active: runner.runningCount,
               queued: runner.queue.length,
               maxConcurrent: runner.maxConcurrent,
             },
           });
+          return;
+        }
+
+        // POST /api/cache/reset
+        if (req.method === 'POST' && pathname === '/api/cache/reset') {
+          try {
+            const result = runner.resetNpmCache();
+            sendJson(res, 200, result);
+          } catch (err) {
+            sendJson(res, err.statusCode || 500, { error: err.message });
+          }
           return;
         }
 
@@ -234,15 +252,22 @@ async function main() {
           const body = await readJsonBody(req).catch(() => ({}));
           const statuses = Array.isArray(body.statuses) ? body.statuses : ['completed', 'failed', 'cancelled'];
           const removed = runner.cleanupJobs(statuses);
-          // Also prune stale incomplete uploads > 24h
+          const referenced = runner.getReferencedArchivePaths();
+
           let prunedUploads = 0;
           const cutoff = Date.now() - 24 * 60 * 60 * 1000;
           for (const entry of fs.readdirSync(UPLOADS_DIR)) {
-            const p = path.join(UPLOADS_DIR, entry);
+            const p = path.resolve(UPLOADS_DIR, entry);
             try {
               const st = fs.statSync(p);
-              if (st.mtimeMs < cutoff) {
-                fs.rmSync(p, { force: true });
+              const isTempSession = entry.endsWith('.part') || entry.endsWith('.meta.json');
+              if (isTempSession) {
+                if (st.mtimeMs < cutoff) {
+                  fs.rmSync(p, { force: true });
+                  prunedUploads++;
+                }
+              } else if (!referenced.has(p)) {
+                fs.rmSync(p, { force: true, maxRetries: 4, retryDelay: 120 });
                 prunedUploads++;
               }
             } catch { /* ignore */ }
@@ -329,6 +354,8 @@ async function main() {
               env: meta.env || {},
               maxRetries: meta.maxRetries ?? 1,
               archivePath: isArchive ? finalPath : null,
+              archiveName: isArchive ? session.filename : null,
+              archiveSizeBytes: isArchive ? fs.statSync(finalPath).size : null,
               inputFiles: isArchive ? (meta.inputFiles || []) : [session.filename],
             });
             if (!isArchive) {
@@ -365,6 +392,8 @@ async function main() {
             outputFile: meta.outputFile || null,
             env: meta.env || {},
             archivePath: isArchive ? uploadPath : null,
+            archiveName: isArchive ? filename : null,
+            archiveSizeBytes: isArchive ? fs.statSync(uploadPath).size : null,
             inputFiles: isArchive ? (meta.inputFiles || []) : [filename],
           });
 
@@ -389,11 +418,13 @@ async function main() {
             const { fields, files } = await parseMultipart(req, boundary, UPLOADS_DIR);
 
             let archivePath = null;
+            let archiveMeta = null;
             const inputFiles = [];
             for (const f of files) {
               const lower = f.originalName.toLowerCase();
               if (!archivePath && (lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar') || lower.endsWith('.zip'))) {
                 archivePath = f.path;
+                archiveMeta = { name: f.originalName, size: f.size };
               } else {
                 inputFiles.push({ savedPath: f.path, originalName: f.originalName });
               }
@@ -405,6 +436,8 @@ async function main() {
               cmd: fields.cmd || '',
               outputFile: fields.outputFile || null,
               archivePath,
+              archiveName: archiveMeta?.name || null,
+              archiveSizeBytes: archiveMeta?.size ?? null,
               inputFiles: inputFiles.map((f) => f.originalName),
             });
 
@@ -464,6 +497,7 @@ async function main() {
               res.write(`event: log\ndata: ${JSON.stringify({ text: existing.text })}\n\n`);
             }
             res.write(`event: status\ndata: ${JSON.stringify({ status: job.status })}\n\n`);
+            res.write(`event: telemetry\ndata: ${JSON.stringify({ telemetry: job.telemetry })}\n\n`);
 
             if (['completed', 'failed', 'cancelled'].includes(job.status)) {
               res.write(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
@@ -473,6 +507,9 @@ async function main() {
 
             const onLog = (text) => {
               res.write(`event: log\ndata: ${JSON.stringify({ text })}\n\n`);
+            };
+            const onTelemetry = (telemetry) => {
+              res.write(`event: telemetry\ndata: ${JSON.stringify({ telemetry })}\n\n`);
             };
             const onStatus = (status) => {
               res.write(`event: status\ndata: ${JSON.stringify({ status })}\n\n`);
@@ -484,12 +521,15 @@ async function main() {
             };
             const cleanup = () => {
               runner.off(`log:${jobId}`, onLog);
+              runner.off(`telemetry:${jobId}`, onTelemetry);
               runner.off(`status:${jobId}`, onStatus);
             };
 
             runner.on(`log:${jobId}`, onLog);
+            runner.on(`telemetry:${jobId}`, onTelemetry);
             runner.on(`status:${jobId}`, onStatus);
             req.on('close', cleanup);
+            res.on('error', cleanup);
             return;
           }
 

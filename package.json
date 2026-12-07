@@ -1,6 +1,6 @@
 {
   "name": "lan-render",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency LAN distributed video render server, web dashboard, and LLM-ready CLI",
   "type": "module",
   "bin": {

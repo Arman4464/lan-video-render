@@ -8,6 +8,72 @@ import { EventEmitter } from 'node:events';
 const execFileAsync = promisify(execFile);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.gif']);
+const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 4, retryDelay: 120 };
+
+function createDefaultTelemetry(extras = {}) {
+  return {
+    stage: 'queued',
+    renderer: null,
+    frameCurrent: null,
+    frameTotal: null,
+    progressPct: null,
+    renderFps: null,
+    encodeFps: null,
+    encodeSpeed: null,
+    bitrate: null,
+    encodedTime: null,
+    encodedSizeKB: null,
+    inputSpec: null,
+    encoder: null,
+    etaSec: null,
+    npmCacheHit: null,
+    npmCacheKey: null,
+    archiveName: extras.archiveName || null,
+    archiveSizeBytes: extras.archiveSizeBytes ?? null,
+    queueWaitMs: null,
+    prepDurationMs: null,
+    renderDurationMs: null,
+    totalDurationMs: null,
+  };
+}
+
+function parseFraction(rateStr) {
+  if (!rateStr) return null;
+  const parts = String(rateStr).split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (den > 0 && Number.isFinite(num)) return +(num / den).toFixed(2);
+  }
+  const n = Number(rateStr);
+  return Number.isFinite(n) && n > 0 ? +n.toFixed(2) : null;
+}
+
+function dirSizeBytes(dirPath) {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  const stack = [dirPath];
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(cur, entry.name);
+      try {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile()) total += fs.statSync(full).size;
+      } catch {
+        // ignore transient file errors
+      }
+    }
+  }
+  return total;
+}
 
 export class RenderRunner extends EventEmitter {
   constructor({ dataDir, maxConcurrent = 1, capabilities }) {
@@ -26,6 +92,7 @@ export class RenderRunner extends EventEmitter {
     this.queue = [];
     this.activeProcesses = new Map();
     this.runningCount = 0;
+    this._telemetryTimers = new Map();
 
     this._loadJobs();
   }
@@ -37,16 +104,29 @@ export class RenderRunner extends EventEmitter {
       for (const job of raw) {
         job.attempts = job.attempts || 0;
         job.maxRetries = job.maxRetries ?? 1;
+        job.telemetry = {
+          ...createDefaultTelemetry({
+            archiveName: job.archivePath ? path.basename(job.archivePath) : null,
+          }),
+          stage: job.status,
+          ...(job.telemetry || {}),
+        };
+        if (['completed', 'failed', 'cancelled'].includes(job.status) && job.telemetry.stage === 'queued') {
+          job.telemetry.stage = job.status;
+        }
         if (job.status === 'queued') {
+          job.telemetry.stage = 'queued';
           this.queue.push(job.id);
         } else if (job.status === 'rendering' || job.status === 'preparing') {
           if (job.attempts <= job.maxRetries) {
             job.status = 'queued';
+            job.telemetry.stage = 'queued';
             job.error = null;
             this.queue.push(job.id);
             this._log(job, '[lan-render] Server restarted; resuming interrupted job...');
           } else {
             job.status = 'failed';
+            job.telemetry.stage = 'failed';
             job.error = 'Server restarted while job was active';
             job.finishedAt = new Date().toISOString();
           }
@@ -66,10 +146,95 @@ export class RenderRunner extends EventEmitter {
     const list = Array.from(this.jobs.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-    fs.writeFileSync(this.dbPath, JSON.stringify(list.slice(0, 200), null, 2));
+    const kept = list.slice(0, 200);
+    const evicted = list.slice(200);
+    for (const oldJob of evicted) {
+      if (['queued', 'preparing', 'rendering'].includes(oldJob.status)) continue;
+      this.jobs.delete(oldJob.id);
+      this._removeJobFiles(oldJob);
+    }
+    fs.writeFileSync(this.dbPath, JSON.stringify(kept, null, 2));
   }
 
-  createJob({ name, type, cmd, outputFile, env = {}, inputFiles = [], archivePath = null, maxRetries = 1 }) {
+  _removeJobFiles(job) {
+    if (job.jobRoot) {
+      try {
+        fs.rmSync(job.jobRoot, RM_RETRY_OPTS);
+      } catch {
+        // ignore if already deleted
+      }
+    }
+    if (job.archivePath) {
+      const stillReferenced = Array.from(this.jobs.values()).some(
+        (other) => other.id !== job.id && other.archivePath === job.archivePath
+      );
+      if (!stillReferenced) {
+        try {
+          fs.rmSync(job.archivePath, { force: true, maxRetries: 4, retryDelay: 120 });
+        } catch {
+          // ignore if missing
+        }
+      }
+    }
+  }
+
+  getReferencedArchivePaths() {
+    const set = new Set();
+    for (const job of this.jobs.values()) {
+      if (job.archivePath) set.add(path.resolve(job.archivePath));
+    }
+    return set;
+  }
+
+  getNpmCacheStats() {
+    if (!fs.existsSync(this.npmCacheDir)) {
+      return { entries: 0, totalBytes: 0, totalMB: 0 };
+    }
+    const entries = fs.readdirSync(this.npmCacheDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+    let totalBytes = 0;
+    for (const e of entries) {
+      totalBytes += dirSizeBytes(path.join(this.npmCacheDir, e.name));
+    }
+    return {
+      entries: entries.length,
+      totalBytes,
+      totalMB: +(totalBytes / (1024 * 1024)).toFixed(1),
+    };
+  }
+
+  resetNpmCache() {
+    if (this.runningCount > 0 || this.queue.length > 0) {
+      const err = new Error('Cannot reset npm cache while jobs are active or queued.');
+      err.statusCode = 409;
+      throw err;
+    }
+    const before = this.getNpmCacheStats();
+    if (fs.existsSync(this.npmCacheDir)) {
+      for (const entry of fs.readdirSync(this.npmCacheDir, { withFileTypes: true })) {
+        fs.rmSync(path.join(this.npmCacheDir, entry.name), RM_RETRY_OPTS);
+      }
+    }
+    return {
+      ok: true,
+      removedEntries: before.entries,
+      freedBytes: before.totalBytes,
+      freedMB: before.totalMB,
+      npmCache: this.getNpmCacheStats(),
+    };
+  }
+
+  createJob({
+    name,
+    type,
+    cmd,
+    outputFile,
+    env = {},
+    inputFiles = [],
+    archivePath = null,
+    archiveName = null,
+    archiveSizeBytes = null,
+    maxRetries = 1,
+  }) {
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const jobRoot = path.join(this.jobsDir, id);
     const workDir = path.join(jobRoot, 'work');
@@ -79,6 +244,15 @@ export class RenderRunner extends EventEmitter {
     fs.mkdirSync(workDir, { recursive: true });
     fs.mkdirSync(outputDir, { recursive: true });
     fs.writeFileSync(logPath, '');
+
+    let resolvedSize = archiveSizeBytes;
+    if (resolvedSize == null && archivePath && fs.existsSync(archivePath)) {
+      try {
+        resolvedSize = fs.statSync(archivePath).size;
+      } catch {
+        resolvedSize = null;
+      }
+    }
 
     const job = {
       id,
@@ -102,6 +276,10 @@ export class RenderRunner extends EventEmitter {
       exitCode: null,
       error: null,
       outputs: [],
+      telemetry: createDefaultTelemetry({
+        archiveName: archiveName || (archivePath ? path.basename(archivePath) : null),
+        archiveSizeBytes: resolvedSize,
+      }),
     };
 
     this.jobs.set(id, job);
@@ -119,6 +297,7 @@ export class RenderRunner extends EventEmitter {
       type: job.type,
       cmd: job.cmd,
       outputFile: job.outputFile,
+      inputFiles: job.inputFiles || [],
       status: job.status,
       attempts: job.attempts || 0,
       maxRetries: job.maxRetries ?? 1,
@@ -128,6 +307,7 @@ export class RenderRunner extends EventEmitter {
       exitCode: job.exitCode,
       error: job.error,
       outputs: job.outputs,
+      telemetry: job.telemetry || createDefaultTelemetry(),
     };
   }
 
@@ -167,6 +347,186 @@ export class RenderRunner extends EventEmitter {
     this.emit(`log:${job.id}`, text);
   }
 
+  _emitTelemetry(job, immediate = false) {
+    const key = job.id;
+    if (immediate) {
+      const pending = this._telemetryTimers.get(key);
+      if (pending) {
+        clearTimeout(pending);
+        this._telemetryTimers.delete(key);
+      }
+      this.emit(`telemetry:${key}`, job.telemetry);
+      return;
+    }
+    if (this._telemetryTimers.has(key)) return;
+    const t = setTimeout(() => {
+      this._telemetryTimers.delete(key);
+      if (this.jobs.has(key)) {
+        this.emit(`telemetry:${key}`, job.telemetry);
+      }
+    }, 250);
+    this._telemetryTimers.set(key, t);
+  }
+
+  _setStage(job, stage) {
+    if (!job.telemetry) job.telemetry = createDefaultTelemetry();
+    if (job.telemetry.stage !== stage) {
+      job.telemetry.stage = stage;
+      this._emitTelemetry(job, true);
+    }
+  }
+
+  _parseTelemetryChunk(job, rawText, renderStartMs) {
+    if (!job.telemetry) job.telemetry = createDefaultTelemetry();
+    const t = job.telemetry;
+    let changed = false;
+
+    const lines = rawText.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      const renMatch = line.match(/^Renderer:\s*(.+)$/i);
+      if (renMatch) {
+        t.renderer = renMatch[1].trim();
+        changed = true;
+      }
+
+      const streamMatch = line.match(/Stream #\d+:\d+:\s*Video:.*?(\d{3,5}x\d{3,5}).*?([\d.]+)\s*fps/i);
+      if (streamMatch) {
+        t.inputSpec = `${streamMatch[1]} @ ${streamMatch[2]} fps`;
+        changed = true;
+      }
+
+      const encMatch = line.match(/Lavc[\d.]+\s+(libx264|h264_nvenc|libx265|libvpx(?:-vp9)?|libaom-av1)/i);
+      if (encMatch) {
+        t.encoder = encMatch[1];
+        changed = true;
+      }
+
+      // e.g. "frame 59/1424 (4.2%, 4.4 fps, elapsed 13.7s)"
+      const frameScriptMatch = line.match(/frame\s+(\d+)\s*\/\s*(\d+)\s*\(\s*([\d.]+)%\s*(?:,\s*([\d.]+)\s*fps)?/i);
+      if (frameScriptMatch) {
+        t.frameCurrent = Number(frameScriptMatch[1]);
+        t.frameTotal = Number(frameScriptMatch[2]);
+        t.progressPct = +Math.min(100, Number(frameScriptMatch[3])).toFixed(1);
+        if (frameScriptMatch[4]) t.renderFps = Number(frameScriptMatch[4]);
+        if (t.stage !== 'rendering') t.stage = 'rendering';
+        changed = true;
+      }
+
+      // Remotion progress: "Rendered 120/900" or "Encoding video 45/900"
+      const remotionMatch = line.match(/(Rendered|Encoding(?:\s+video|\s+frames)?)\s+(\d+)\s*\/\s*(\d+)/i);
+      if (remotionMatch) {
+        const cur = Number(remotionMatch[2]);
+        const tot = Number(remotionMatch[3]);
+        if (tot > 0) {
+          t.frameCurrent = cur;
+          t.frameTotal = tot;
+          t.progressPct = +Math.min(100, (cur / tot) * 100).toFixed(1);
+          t.stage = /encoding/i.test(remotionMatch[1]) ? 'encoding' : 'rendering';
+          changed = true;
+        }
+      }
+
+      // Generic percentage: "rendering 32% (11s of 35s)"
+      const pctMatch = line.match(/rendering\s+([\d.]+)%\s*(?:\(\s*([\d.]+)s\s+of\s+([\d.]+)s\s*\))?/i);
+      if (pctMatch) {
+        t.progressPct = +Math.min(100, Number(pctMatch[1])).toFixed(1);
+        if (pctMatch[2] && pctMatch[3]) {
+          t.etaSec = Math.max(0, Math.round(Number(pctMatch[3]) - Number(pctMatch[2])));
+        }
+        if (t.stage !== 'rendering') t.stage = 'rendering';
+        changed = true;
+      }
+
+      // Muxing detection
+      if (/Output #0,\s*mp4,\s*to\s*'.*final/i.test(line) || /Stream mapping:[\s\S]*copy/i.test(line)) {
+        if (t.frameTotal && t.frameCurrent >= t.frameTotal - 1) {
+          t.stage = 'muxing';
+          changed = true;
+        }
+      }
+
+      // FFmpeg progress line: "frame=  148 fps=4.0 q=23.0 size= 3584KiB time=00:00:04.86 bitrate=6033.0kbits/s speed=0.132x"
+      const ffMatch = line.match(
+        /frame=\s*(\d+)\s+fps=\s*([\d.]+).*?size=\s*(\d+)\s*KiB.*?time=\s*([0-9:.]+|N\/A)\s+bitrate=\s*([\S]+)\s+speed=\s*([\S]+)/i
+      );
+      if (ffMatch) {
+        const ffFrame = Number(ffMatch[1]);
+        const ffFps = Number(ffMatch[2]);
+        t.encodeFps = Number.isFinite(ffFps) ? ffFps : t.encodeFps;
+        t.encodedSizeKB = Number(ffMatch[3]);
+        t.encodedTime = ffMatch[4] === 'N/A' ? null : ffMatch[4];
+        t.bitrate = ffMatch[5] === 'N/A' ? null : ffMatch[5];
+        t.encodeSpeed = ffMatch[6] === 'N/A' ? null : ffMatch[6];
+        if (!t.frameTotal && ffFrame > 0) {
+          t.frameCurrent = ffFrame;
+        }
+        if (t.stage === 'preparing' || t.stage === 'queued') {
+          t.stage = 'encoding';
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      if (t.frameTotal && t.frameCurrent !== null && t.frameTotal > t.frameCurrent) {
+        const fps = t.renderFps || t.encodeFps;
+        if (fps && fps > 0) {
+          t.etaSec = Math.max(0, Math.round((t.frameTotal - t.frameCurrent) / fps));
+        }
+      } else if (t.progressPct && t.progressPct > 2 && t.progressPct < 100 && renderStartMs) {
+        const elapsedSec = (Date.now() - renderStartMs) / 1000;
+        t.etaSec = Math.max(0, Math.round((elapsedSec * (100 - t.progressPct)) / t.progressPct));
+      } else if (t.progressPct >= 100) {
+        t.etaSec = 0;
+      }
+      this._emitTelemetry(job, false);
+    }
+  }
+
+  async _probeOutputMedia(filePath) {
+    try {
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+        { timeout: 6000, windowsHide: true, maxBuffer: 1024 * 1024 }
+      );
+      const parsed = JSON.parse(stdout || '{}');
+      const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const format = parsed.format || {};
+      const v = streams.find((s) => s.codec_type === 'video');
+      const a = streams.find((s) => s.codec_type === 'audio');
+
+      const durationSec = format.duration
+        ? +Number(format.duration).toFixed(2)
+        : v?.duration
+          ? +Number(v.duration).toFixed(2)
+          : null;
+      const fps = parseFraction(v?.avg_frame_rate) || parseFraction(v?.r_frame_rate);
+      const nbFrames = v?.nb_frames ? Number(v.nb_frames) : null;
+      const totalFrames = Number.isFinite(nbFrames) && nbFrames > 0
+        ? nbFrames
+        : durationSec && fps
+          ? Math.round(durationSec * fps)
+          : null;
+
+      return {
+        width: v?.width || null,
+        height: v?.height || null,
+        fps,
+        totalFrames,
+        durationSec,
+        videoCodec: v?.codec_name || null,
+        pixFmt: v?.pix_fmt || null,
+        bitrateKbps: format.bit_rate ? Math.round(Number(format.bit_rate) / 1000) : null,
+        audioCodec: a?.codec_name || null,
+        audioSampleRate: a?.sample_rate ? Number(a.sample_rate) : null,
+        audioChannels: a?.channels || null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async cancelJob(id) {
     const job = this.jobs.get(id);
     if (!job) return null;
@@ -175,6 +535,7 @@ export class RenderRunner extends EventEmitter {
       this.queue = this.queue.filter((qid) => qid !== id);
       job.status = 'cancelled';
       job.finishedAt = new Date().toISOString();
+      this._setStage(job, 'cancelled');
       this._log(job, '[lan-render] Job cancelled while queued.');
       this._saveJobs();
       this.emit(`status:${job.id}`, job.status);
@@ -184,6 +545,7 @@ export class RenderRunner extends EventEmitter {
     const child = this.activeProcesses.get(id);
     if (child && child.pid) {
       job.status = 'cancelled';
+      this._setStage(job, 'cancelled');
       this._log(job, '[lan-render] Cancelling active render process...');
       await this._killTree(child.pid);
       return this.sanitizeJob(job);
@@ -200,7 +562,7 @@ export class RenderRunner extends EventEmitter {
     this.queue = this.queue.filter((qid) => qid !== id);
     this.jobs.delete(id);
     this._saveJobs();
-    fs.rmSync(job.jobRoot, { recursive: true, force: true });
+    this._removeJobFiles(job);
     return true;
   }
 
@@ -214,9 +576,20 @@ export class RenderRunner extends EventEmitter {
     job.error = null;
     job.exitCode = null;
     job.finishedAt = null;
+    job.outputs = [];
+    job.telemetry = createDefaultTelemetry({
+      archiveName: job.telemetry?.archiveName || (job.archivePath ? path.basename(job.archivePath) : null),
+      archiveSizeBytes: job.telemetry?.archiveSizeBytes ?? null,
+    });
+    if (fs.existsSync(job.outputDir)) {
+      for (const entry of fs.readdirSync(job.outputDir)) {
+        fs.rmSync(path.join(job.outputDir, entry), RM_RETRY_OPTS);
+      }
+    }
     this.queue.push(id);
     this._saveJobs();
     this._log(job, `\n[lan-render] Manual retry requested. Re-queued job ${id}.`);
+    this._emitTelemetry(job, true);
     this.emit(`status:${job.id}`, job.status);
     this._pump();
     return this.sanitizeJob(job);
@@ -227,8 +600,9 @@ export class RenderRunner extends EventEmitter {
     let removed = 0;
     for (const [id, job] of this.jobs.entries()) {
       if (set.has(job.status)) {
+        this.queue = this.queue.filter((qid) => qid !== id);
         this.jobs.delete(id);
-        fs.rmSync(job.jobRoot, { recursive: true, force: true });
+        this._removeJobFiles(job);
         removed++;
       }
     }
@@ -271,6 +645,7 @@ export class RenderRunner extends EventEmitter {
 
   async _extractArchive(job) {
     if (!job.archivePath || !fs.existsSync(job.archivePath)) return;
+    this._setStage(job, 'extracting');
     const lower = job.archivePath.toLowerCase();
     this._log(job, `[lan-render] Extracting uploaded archive: ${path.basename(job.archivePath)}`);
     if (lower.endsWith('.zip')) {
@@ -307,15 +682,25 @@ export class RenderRunner extends EventEmitter {
     const cachedDir = path.join(this.npmCacheDir, hash);
     const cachedNm = path.join(cachedDir, 'node_modules');
 
+    job.telemetry.npmCacheKey = hash;
+
     if (fs.existsSync(cachedNm)) {
+      job.telemetry.npmCacheHit = true;
+      this._setStage(job, 'installing');
       this._log(job, `[lan-render] Reusing cached node_modules (${hash})`);
       fs.symlinkSync(cachedNm, nmPath, process.platform === 'win32' ? 'junction' : 'dir');
+      this._emitTelemetry(job, true);
       return;
     }
 
+    job.telemetry.npmCacheHit = false;
+    this._setStage(job, 'installing');
     this._log(job, `[lan-render] Installing npm dependencies (cache key ${hash})...`);
     const exitCode = await this._spawnAndStream(job, 'npm install --no-audit --no-fund', [], job.workDir, {}, true);
     if (exitCode !== 0) {
+      if (fs.existsSync(nmPath)) {
+        fs.rmSync(nmPath, RM_RETRY_OPTS);
+      }
       throw new Error(`npm install failed with exit code ${exitCode}`);
     }
 
@@ -382,7 +767,7 @@ export class RenderRunner extends EventEmitter {
     return cmd;
   }
 
-  _spawnAndStream(job, command, args, cwd, extraEnv = {}, useShell = false) {
+  _spawnAndStream(job, command, args, cwd, extraEnv = {}, useShell = false, renderStartMs = null) {
     const hints = this.capabilities?.renderHints || {};
     const hasNvenc = Boolean(this.capabilities?.tools?.ffmpeg?.nvenc);
     const chromiumFlags = (hints.chromiumFlags || []).join(' ');
@@ -407,8 +792,14 @@ export class RenderRunner extends EventEmitter {
       });
       this.activeProcesses.set(job.id, child);
 
-      child.stdout?.on('data', (d) => this._log(job, d.toString('utf8')));
-      child.stderr?.on('data', (d) => this._log(job, d.toString('utf8')));
+      const handleChunk = (d) => {
+        const text = d.toString('utf8');
+        this._log(job, text);
+        this._parseTelemetryChunk(job, text, renderStartMs);
+      };
+
+      child.stdout?.on('data', handleChunk);
+      child.stderr?.on('data', handleChunk);
       child.on('error', (err) => {
         this.activeProcesses.delete(job.id);
         reject(err);
@@ -420,30 +811,8 @@ export class RenderRunner extends EventEmitter {
     });
   }
 
-  _collectOutputs(job, startTimeMs) {
-    const found = [];
-
-    const walk = (dir, allowAll) => {
-      if (!fs.existsSync(dir)) return;
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name === 'node_modules' || entry.name === '.git') continue;
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full, allowAll);
-        } else if (entry.isFile()) {
-          const ext = path.extname(entry.name).toLowerCase();
-          const stat = fs.statSync(full);
-          if (allowAll || (VIDEO_EXTS.has(ext) && stat.mtimeMs >= startTimeMs - 2000)) {
-            found.push({ full, name: entry.name, size: stat.size, mtimeMs: stat.mtimeMs });
-          }
-        }
-      }
-    };
-
-    // 1. Files already written to outputDir
-    walk(job.outputDir, true);
-
-    // 2. If user specified outputFile in workDir, copy it to outputDir
+  async _collectOutputs(job, startTimeMs) {
+    // 1. Copy specified outputFile in workDir -> outputDir (always overwrite on retry)
     if (job.outputFile) {
       const candidate = path.resolve(job.workDir, job.outputFile);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -454,7 +823,7 @@ export class RenderRunner extends EventEmitter {
       }
     }
 
-    // 3. Scan workDir for newly created video files
+    // 2. Scan workDir for newly created video files
     const workVideos = [];
     const scanWork = (dir) => {
       if (!fs.existsSync(dir)) return;
@@ -475,23 +844,24 @@ export class RenderRunner extends EventEmitter {
 
     for (const v of workVideos) {
       const dest = path.join(job.outputDir, v.name);
-      if (!fs.existsSync(dest)) {
-        fs.copyFileSync(v.full, dest);
-      }
+      fs.copyFileSync(v.full, dest);
     }
 
-    // Final list from outputDir
+    // 3. Probe all outputs in outputDir with ffprobe
     const finalOutputs = [];
     if (fs.existsSync(job.outputDir)) {
-      for (const entry of fs.readdirSync(job.outputDir, { withFileTypes: true })) {
-        if (entry.isFile()) {
-          const stat = fs.statSync(path.join(job.outputDir, entry.name));
-          finalOutputs.push({
-            name: entry.name,
-            size: stat.size,
-            url: `/api/jobs/${job.id}/files/${encodeURIComponent(entry.name)}`,
-          });
-        }
+      const entries = fs.readdirSync(job.outputDir, { withFileTypes: true }).filter((e) => e.isFile());
+      for (const entry of entries) {
+        const fullPath = path.join(job.outputDir, entry.name);
+        const stat = fs.statSync(fullPath);
+        const ext = path.extname(entry.name).toLowerCase();
+        const media = VIDEO_EXTS.has(ext) ? await this._probeOutputMedia(fullPath) : null;
+        finalOutputs.push({
+          name: entry.name,
+          size: stat.size,
+          url: `/api/jobs/${job.id}/files/${encodeURIComponent(entry.name)}`,
+          media,
+        });
       }
     }
     return finalOutputs;
@@ -502,6 +872,9 @@ export class RenderRunner extends EventEmitter {
     job.attempts = (job.attempts || 0) + 1;
     job.startedAt = job.startedAt || new Date().toISOString();
     job.status = 'preparing';
+    if (!job.telemetry) job.telemetry = createDefaultTelemetry();
+    job.telemetry.queueWaitMs = Math.max(0, new Date(job.startedAt).getTime() - new Date(job.createdAt).getTime());
+    this._setStage(job, 'preparing');
     this._saveJobs();
     this.emit(`status:${job.id}`, job.status);
 
@@ -513,23 +886,47 @@ export class RenderRunner extends EventEmitter {
       await this._prepareNodeDeps(job);
       if (job.status === 'cancelled') return;
 
+      const prepDoneMs = Date.now();
+      job.telemetry.prepDurationMs = prepDoneMs - startTimeMs;
+
       const commandLine = this._buildCommand(job);
       job.status = 'rendering';
+      this._setStage(job, job.type === 'ffmpeg' ? 'encoding' : 'rendering');
       this._saveJobs();
       this.emit(`status:${job.id}`, job.status);
 
       this._log(job, `[lan-render] Attempt ${job.attempts}/${1 + (job.maxRetries ?? 1)} — Executing: ${commandLine}`);
-      const exitCode = await this._spawnAndStream(job, commandLine, [], job.workDir, job.env, true);
+      const renderStartMs = Date.now();
+      const exitCode = await this._spawnAndStream(job, commandLine, [], job.workDir, job.env, true, renderStartMs);
       job.exitCode = exitCode;
+      job.telemetry.renderDurationMs = Date.now() - renderStartMs;
 
       if (job.status === 'cancelled') {
         job.finishedAt = new Date().toISOString();
+        job.telemetry.totalDurationMs = Date.now() - startTimeMs;
+        this._setStage(job, 'cancelled');
         this._log(job, '[lan-render] Job cancelled.');
       } else if (exitCode === 0) {
-        job.outputs = this._collectOutputs(job, startTimeMs);
+        this._setStage(job, 'probing');
+        job.outputs = await this._collectOutputs(job, startTimeMs);
         job.status = 'completed';
         job.error = null;
         job.finishedAt = new Date().toISOString();
+        job.telemetry.progressPct = 100;
+        job.telemetry.etaSec = 0;
+        job.telemetry.totalDurationMs = Date.now() - startTimeMs;
+        const primaryMedia = job.outputs[0]?.media;
+        if (primaryMedia?.totalFrames && !job.telemetry.frameTotal) {
+          job.telemetry.frameTotal = primaryMedia.totalFrames;
+          job.telemetry.frameCurrent = primaryMedia.totalFrames;
+        }
+        if (primaryMedia?.width && primaryMedia?.height && !job.telemetry.inputSpec) {
+          job.telemetry.inputSpec = `${primaryMedia.width}x${primaryMedia.height} @ ${primaryMedia.fps || '?'} fps`;
+        }
+        if (primaryMedia?.videoCodec && !job.telemetry.encoder) {
+          job.telemetry.encoder = primaryMedia.videoCodec;
+        }
+        this._setStage(job, 'completed');
         this._log(
           job,
           `[lan-render] Completed in ${((Date.now() - startTimeMs) / 1000).toFixed(1)}s. Outputs: ${
@@ -547,6 +944,7 @@ export class RenderRunner extends EventEmitter {
           const delayMs = 2000 * job.attempts;
           job.status = 'queued';
           job.error = `Attempt ${job.attempts} failed (${msg}); retrying in ${delayMs / 1000}s...`;
+          this._setStage(job, 'queued');
           this._log(job, `[lan-render] ${job.error}`);
           this._saveJobs();
           this.emit(`status:${job.id}`, job.status);
@@ -561,12 +959,15 @@ export class RenderRunner extends EventEmitter {
         job.status = 'failed';
         job.error = msg;
         job.finishedAt = new Date().toISOString();
+        job.telemetry.totalDurationMs = Date.now() - startTimeMs;
+        this._setStage(job, 'failed');
         this._log(job, `[lan-render] FAILED: ${job.error}`);
       }
     }
 
     if (!shouldRetry) {
       this._saveJobs();
+      this._emitTelemetry(job, true);
       this.emit(`status:${job.id}`, job.status);
     }
   }

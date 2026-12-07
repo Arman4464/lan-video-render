@@ -3,169 +3,288 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LAN Render Farm</title>
+  <title>LAN Render Farm — Swiss Timetable Console</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo-mark">▶</div>
-      <div>
-        <div class="brand-title">
+  <div class="paper-sheet">
+    <!-- Broadsheet Masthead -->
+    <header class="masthead">
+      <div class="masthead-left">
+        <div class="brand-seal" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="2" />
+            <path d="M10 9l5 3-5 3V9z" />
+          </svg>
+        </div>
+        <div class="masthead-title-row">
           <h1>LAN Render Farm</h1>
-          <span class="pill" id="hostBadge">
-            <span class="dot" id="healthDot"></span>
+          <span class="host-pill" id="hostBadge">
+            <span class="status-dot" id="healthDot" aria-hidden="true"></span>
             <span id="hostText">Connecting...</span>
           </span>
         </div>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <input type="password" id="tokenInput" placeholder="Bearer Token (optional)" aria-label="Auth Token" />
-      <button class="btn secondary" id="refreshBtn">↻ Refresh</button>
-    </div>
-  </header>
 
-  <main class="container">
-    <!-- KPI Strip -->
-    <section class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Worker CPU & RAM</div>
-        <div class="kpi-val" id="kpiCpu">—</div>
-        <div class="kpi-sub" id="kpiRam">—</div>
+      <div class="masthead-actions">
+        <label class="sr-only" for="tokenInput">Bearer Token</label>
+        <input type="password" id="tokenInput" class="token-input" placeholder="Bearer Token (optional)" />
+        <button type="button" class="btn secondary" id="resetCacheBtn" title="Delete all cached node_modules folders in data/npm-cache">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M6 6l1 14h10l1-14" />
+          </svg>
+          <span id="resetCacheLabel">Reset npm Cache</span>
+        </button>
+        <button type="button" class="btn secondary" id="refreshBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span>Refresh</span>
+        </button>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">GPU & Encoder</div>
-        <div class="kpi-val" id="kpiGpu">—</div>
-        <div class="kpi-sub" id="kpiEncoder">—</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Active / Queued</div>
-        <div class="kpi-val" id="kpiQueue">0 / 0</div>
-        <div class="kpi-sub" id="kpiConc">Max concurrency: 1</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Completed / Failed</div>
-        <div class="kpi-val" id="kpiTotals">0 / 0</div>
-        <div class="kpi-sub" id="kpiAvg">Avg render: —</div>
-      </div>
-    </section>
+    </header>
 
-    <div id="hwNotes" class="notes"></div>
-
-    <!-- Main 2-Col Studio Grid -->
-    <section class="studio-grid">
-      <!-- Left: Submit Job -->
-      <div class="card">
-        <div class="card-head">
-          <h2>New Render Job</h2>
-          <div class="preset-row">
-            <button type="button" class="chip" data-preset="node">Roblox Short</button>
-            <button type="button" class="chip" data-preset="remotion">Remotion</button>
-            <button type="button" class="chip" data-preset="ffmpeg">FFmpeg x264</button>
-          </div>
+    <main class="broadsheet">
+      <!-- Ruled System Telemetry Ticker -->
+      <section class="ticker-strip" aria-label="Host System Capabilities">
+        <div class="ticker-cell">
+          <div class="ticker-label">Host CPU & Memory</div>
+          <div class="ticker-val" id="kpiCpu">—</div>
+          <div class="ticker-sub" id="kpiRam">—</div>
+          <progress id="ramProgress" class="meter" max="100" value="0" aria-label="Host memory usage"></progress>
         </div>
+        <div class="ticker-cell">
+          <div class="ticker-label">GPU & Video Encoder</div>
+          <div class="ticker-val" id="kpiGpu">—</div>
+          <div class="ticker-sub" id="kpiEncoder">—</div>
+        </div>
+        <div class="ticker-cell">
+          <div class="ticker-label">Active / Queued Slots</div>
+          <div class="ticker-val" id="kpiQueue">0 / 0</div>
+          <div class="ticker-sub" id="kpiConc">Max concurrency: 1</div>
+        </div>
+        <div class="ticker-cell">
+          <div class="ticker-label">Session Output Record</div>
+          <div class="ticker-val" id="kpiTotals">0 / 0</div>
+          <div class="ticker-sub" id="kpiAvg">Avg render: —</div>
+        </div>
+      </section>
 
-        <form id="submitForm" class="form">
-          <div class="row">
-            <label>
-              Job Name
-              <input type="text" id="jobName" placeholder="my-video-render" />
-            </label>
-            <label>
-              Pipeline Type
-              <select id="jobType">
-                <option value="node">Node / Roblox Short (render.mjs)</option>
-                <option value="remotion">Remotion Project</option>
-                <option value="ffmpeg">FFmpeg Pipeline</option>
-                <option value="custom">Custom Command</option>
-              </select>
-            </label>
-          </div>
+      <div id="hwNotes" class="hw-banner" role="status" aria-live="polite"></div>
 
-          <label>
-            Render Command
-            <input type="text" id="jobCmd" placeholder="node render.mjs" />
-          </label>
-
-          <div class="row">
-            <label>
-              Output Filename (optional)
-              <input type="text" id="jobOut" placeholder="output.mp4" />
-            </label>
-            <label>
-              Auto-Retries on Failure
-              <select id="jobRetries">
-                <option value="0">0 retries</option>
-                <option value="1" selected>1 retry</option>
-                <option value="2">2 retries</option>
-                <option value="3">3 retries</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="dropzone" id="dropzone">
-            <input type="file" id="jobFile" />
-            <div class="dropzone-text" id="dropzoneText">
-              <strong>Drop project archive (.tar.gz / .zip) or media file</strong>
-              <span>or click to browse — resumable chunked upload</span>
+      <!-- Primary Two-Column Broadsheet Workspace -->
+      <section class="workspace-grid">
+        <!-- Left Column: Dispatch Form -->
+        <section class="dispatch-col" aria-labelledby="dispatchHeading">
+          <div class="section-bar">
+            <h2 id="dispatchHeading">Dispatch Render</h2>
+            <div class="preset-row" role="group" aria-label="Pipeline presets">
+              <button type="button" class="chip" data-preset="node">Roblox Short</button>
+              <button type="button" class="chip" data-preset="remotion">Remotion</button>
+              <button type="button" class="chip" data-preset="ffmpeg">FFmpeg x264</button>
             </div>
           </div>
 
-          <div id="uploadProgressWrap" class="progress-wrap" style="display:none;">
-            <div class="progress-meta">
-              <span id="uploadStatusText">Uploading...</span>
-              <span id="uploadPctText">0%</span>
+          <form id="submitForm" class="form">
+            <div class="field-row">
+              <label>
+                <span>Job Name</span>
+                <input type="text" id="jobName" placeholder="lemon-short" />
+              </label>
+              <label>
+                <span>Pipeline</span>
+                <select id="jobType">
+                  <option value="node">Node / Playwright (render.mjs)</option>
+                  <option value="remotion">Remotion Project</option>
+                  <option value="ffmpeg">FFmpeg Pipeline</option>
+                  <option value="custom">Custom Command</option>
+                </select>
+              </label>
             </div>
-            <div class="progress-bar"><div class="progress-fill" id="uploadProgressFill"></div></div>
-          </div>
 
-          <button type="submit" class="btn primary full" id="submitBtn">Queue Render Job</button>
-        </form>
-      </div>
-
-      <!-- Right: Live Inspector & Preview -->
-      <div class="card inspector-card">
-        <div class="card-head">
-          <h2 id="logTitle">Job Inspector</h2>
-          <div class="inspector-actions">
-            <label class="toggle-inline">
-              <input type="checkbox" id="autoScrollToggle" checked /> Auto-scroll
+            <label>
+              <span>Render Command</span>
+              <input type="text" id="jobCmd" class="mono-input" placeholder="node render.mjs full" />
             </label>
-            <button type="button" class="btn sm secondary" id="copyLogBtn">Copy Logs</button>
-          </div>
-        </div>
-        <pre id="logOutput" class="log-box">Select a job from the queue below to stream live logs and preview rendered video.</pre>
-        <div id="videoPreviewWrap" class="preview-wrap" style="display:none;">
-          <video id="videoPreview" controls playsinline></video>
-          <div id="downloadLinks" class="download-links"></div>
-        </div>
-      </div>
-    </section>
 
-    <!-- Queue & History -->
-    <section class="card">
-      <div class="card-head wrap">
-        <div class="filter-group">
-          <h2>Render Queue & History</h2>
-          <div class="filter-pills" id="filterPills">
-            <button type="button" class="chip active" data-filter="all">All</button>
-            <button type="button" class="chip" data-filter="active">Active</button>
-            <button type="button" class="chip" data-filter="queued">Queued</button>
-            <button type="button" class="chip" data-filter="completed">Completed</button>
-            <button type="button" class="chip" data-filter="failed">Failed</button>
+            <div class="field-row">
+              <label>
+                <span>Output File (optional)</span>
+                <input type="text" id="jobOut" class="mono-input" placeholder="out/final.mp4" />
+              </label>
+              <label>
+                <span>Auto-Retries</span>
+                <select id="jobRetries">
+                  <option value="0">0 retries</option>
+                  <option value="1" selected>1 retry</option>
+                  <option value="2">2 retries</option>
+                  <option value="3">3 retries</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="dropzone" id="dropzone">
+              <input type="file" id="jobFile" aria-label="Select project archive or media file" />
+              <div class="dropzone-text" id="dropzoneText">
+                <strong>Drop project archive (.tar.gz / .zip) or media file</strong>
+                <span>Click to browse — 4 MB resumable chunked LAN upload</span>
+              </div>
+            </div>
+
+            <div id="uploadProgressWrap" class="upload-progress" hidden>
+              <div class="upload-meta">
+                <span id="uploadStatusText"></span>
+                <span id="uploadPctText" class="tabular"></span>
+              </div>
+              <progress id="uploadProgressBar" max="100" value="0" aria-label="Upload progress"></progress>
+            </div>
+
+            <button type="submit" class="btn primary full" id="submitBtn">Queue Render Job</button>
+          </form>
+        </section>
+
+        <!-- Right Column: Structured Job Inspector -->
+        <section class="inspector-col" aria-labelledby="inspHeading">
+          <div class="section-bar">
+            <div class="insp-title-wrap">
+              <h2 id="inspHeading">Job Inspector</h2>
+              <span class="insp-id tabular" id="inspJobMeta">Select any job below</span>
+            </div>
+            <div class="insp-toolbar">
+              <button type="button" class="btn sm secondary" id="copyLogBtn" disabled>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span id="copyLogLabel">Copy Logs</span>
+              </button>
+              <button type="button" class="btn sm danger" id="inspDeleteBtn" hidden>Delete Full Job</button>
+            </div>
+          </div>
+
+          <!-- Empty State -->
+          <div id="inspEmpty" class="insp-empty">
+            <p>Select a render job from the timetable below to inspect live frame counts, render FPS, encode speed, GPU backend, timing breakdown, and output media specs.</p>
+          </div>
+
+          <!-- Active / Selected Job Details -->
+          <div id="inspBody" class="insp-body" hidden>
+            <!-- 5-Stage Timetable Strip -->
+            <div class="stage-rail" id="stageRail" aria-label="Render pipeline stages">
+              <div class="stage-step" data-stage="extracting">1. Extract</div>
+              <div class="stage-step" data-stage="installing">2. Dependencies</div>
+              <div class="stage-step" data-stage="rendering">3. Render Frames</div>
+              <div class="stage-step" data-stage="muxing">4. Encode / Mux</div>
+              <div class="stage-step" data-stage="completed">5. Verified</div>
+            </div>
+
+            <!-- Primary Frame & Speed Telemetry Matrix -->
+            <div class="tel-matrix">
+              <div class="tel-cell">
+                <div class="tel-label">Frames & Progress</div>
+                <div class="tel-val accent tabular" id="telFrames">—</div>
+                <progress id="telProgressBar" max="100" value="0" aria-label="Frame progress"></progress>
+                <div class="tel-sub tabular" id="telPctSub">—</div>
+              </div>
+              <div class="tel-cell">
+                <div class="tel-label">Throughput & Speed</div>
+                <div class="tel-val tabular" id="telFps">—</div>
+                <div class="tel-sub tabular" id="telSpeed">—</div>
+              </div>
+              <div class="tel-cell">
+                <div class="tel-label">Video Stream & Codec</div>
+                <div class="tel-val tabular" id="telStream">—</div>
+                <div class="tel-sub tabular" id="telBitrate">—</div>
+              </div>
+              <div class="tel-cell">
+                <div class="tel-label">ETA & Exit</div>
+                <div class="tel-val tabular" id="telEta">—</div>
+                <div class="tel-sub tabular" id="telAttempts">—</div>
+              </div>
+            </div>
+
+            <!-- Structured Specification Table (Replaces log diving) -->
+            <div class="spec-grid">
+              <dl class="spec-table">
+                <div class="spec-row"><dt>WebGL / GPU Renderer</dt><dd id="specRenderer" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>Command Executed</dt><dd id="specCmd" class="mono-dd">—</dd></div>
+                <div class="spec-row"><dt>Archive & Inputs</dt><dd id="specArchive" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>npm Cache</dt><dd id="specCache" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>Timing Breakdown</dt><dd id="specTiming" class="tabular">—</dd></div>
+                <div class="spec-row"><dt>Encoded Buffer / Time</dt><dd id="specEncoded" class="tabular">—</dd></div>
+              </dl>
+
+              <!-- Inline Video Preview + Output Media Specs -->
+              <div id="videoPreviewWrap" class="media-panel" hidden>
+                <video id="videoPreview" controls playsinline></video>
+                <div id="outputMediaSpecs" class="output-specs"></div>
+                <div id="downloadLinks" class="download-links"></div>
+              </div>
+              <div id="mediaPendingBox" class="media-pending">
+                <span>No rendered media files yet. Output resolution, exact frame count, FPS, codec, and preview player will appear here automatically.</span>
+              </div>
+            </div>
+
+            <div id="inspErrorBanner" class="error-banner" hidden></div>
+
+            <!-- Secondary Collapsible Log Drawer -->
+            <details class="log-drawer" id="logDrawer">
+              <summary class="log-summary">
+                <span>Raw Process Output & Event Log</span>
+                <span class="log-meta-badge tabular" id="logCountBadge">0 lines</span>
+              </summary>
+              <div class="log-controls">
+                <div class="log-btn-group">
+                  <button type="button" class="chip active" id="logModeCleanBtn">Clean</button>
+                  <button type="button" class="chip" id="logModeRawBtn">Raw</button>
+                  <button type="button" class="chip" id="logErrFilterBtn">Errors Only</button>
+                </div>
+                <div class="log-btn-group">
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="autoScrollToggle" checked /> Auto-scroll
+                  </label>
+                  <button type="button" class="btn sm secondary" id="downloadLogBtn">Download .log</button>
+                </div>
+              </div>
+              <pre id="logOutput" class="log-box">Select a job to view logs.</pre>
+            </details>
+          </div>
+        </section>
+      </section>
+
+      <!-- Render Timetable Queue -->
+      <section class="queue-section" aria-labelledby="queueHeading">
+        <div class="section-bar wrap">
+          <div class="filter-group">
+            <h2 id="queueHeading">Render Timetable</h2>
+            <div class="filter-pills" id="filterPills" role="group" aria-label="Filter jobs by status">
+              <button type="button" class="chip active" data-filter="all">All</button>
+              <button type="button" class="chip" data-filter="active">Active</button>
+              <button type="button" class="chip" data-filter="queued">Queued</button>
+              <button type="button" class="chip" data-filter="completed">Completed</button>
+              <button type="button" class="chip" data-filter="failed">Failed</button>
+            </div>
+          </div>
+          <div class="queue-tools">
+            <label class="sr-only" for="searchInput">Filter jobs</label>
+            <input type="search" id="searchInput" placeholder="Search name, ID, command..." />
+            <button type="button" class="btn sm danger" id="cleanupBtn">Delete All Jobs</button>
           </div>
         </div>
-        <div class="queue-tools">
-          <input type="search" id="searchInput" placeholder="Filter jobs..." />
-          <button type="button" class="btn sm secondary" id="cleanupBtn">Clear Finished</button>
+
+        <div class="timetable-head" aria-hidden="true">
+          <div>Job & Pipeline</div>
+          <div>Stage & Frames</div>
+          <div>Speed / Media Spec</div>
+          <div>Timing</div>
+          <div class="right-align">Actions</div>
         </div>
-      </div>
-      <div id="jobsList" class="jobs-list">
-        <div class="muted">No jobs yet.</div>
-      </div>
-    </section>
-  </main>
+
+        <div id="jobsList" class="jobs-list">
+          <div class="empty-row">No render jobs recorded yet.</div>
+        </div>
+      </section>
+    </main>
+  </div>
 
   <script src="/app.js"></script>
 </body>
