@@ -12,6 +12,7 @@ let activeEventSource = null;
 let selectedJobId = null;
 let currentFilter = 'all';
 let cachedJobs = [];
+let cachedCapabilities = null;
 let rawLogText = '';
 let logMode = 'clean'; // 'clean' | 'raw'
 let logErrorsOnly = false;
@@ -146,32 +147,121 @@ function armTwoStepButton(btn, armedText, onConfirm, labelEl = btn) {
   armTimers.set(btn, timer);
 }
 
+function stripAnsiClient(text) {
+  return String(text || '').replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+}
+
+function deriveJobDetails(job, logText = '') {
+  const t = job?.telemetry || {};
+  const hints = cachedCapabilities?.renderHints || {};
+  const cleanLog = stripAnsiClient(logText);
+  const subCmdMatch = cleanLog.match(/^Running:\s+(.+)$/m);
+  const subCmd = t.effectiveCmd && t.effectiveCmd !== job.cmd ? t.effectiveCmd : (subCmdMatch ? subCmdMatch[1].trim() : null);
+  const combinedCmd = [job?.cmd || '', subCmd || ''].join(' ');
+
+  let concurrency = t.concurrency ?? null;
+  let concSource = t.concurrency != null ? 'telemetry' : null;
+  const cmdConcMatch = combinedCmd.match(/--concurrency[=\s]+(\d+)|-threads\s+(\d+)/i);
+  const logConcMatch = cleanLog.match(/\bConcurrency\s+(\d+)x?\b/i);
+  if (concurrency == null && cmdConcMatch) {
+    concurrency = Number(cmdConcMatch[1] || cmdConcMatch[2]);
+    concSource = 'cmd';
+  } else if (concurrency == null && logConcMatch) {
+    concurrency = Number(logConcMatch[1]);
+    concSource = 'log';
+  } else if (concurrency == null && job?.env?.LAN_RENDER_CONCURRENCY) {
+    concurrency = Number(job.env.LAN_RENDER_CONCURRENCY);
+    concSource = 'env';
+  } else if (concurrency == null && hints.recommendedConcurrency != null) {
+    concurrency = Number(hints.recommendedConcurrency);
+    concSource = 'host default';
+  }
+
+  let glBackend = t.glBackend || null;
+  const glMatch = combinedCmd.match(/--gl[=\s]+([A-Za-z0-9_-]+)/i);
+  if (!glBackend && glMatch) glBackend = glMatch[1];
+  else if (!glBackend && job?.env?.LAN_RENDER_GL) glBackend = job.env.LAN_RENDER_GL;
+  else if (!glBackend && hints.recommendedGl) glBackend = hints.recommendedGl;
+
+  const compMatch = cleanLog.match(/\bComposition\s+([^\r\n]+)/i);
+  const composition = t.composition || (compMatch ? compMatch[1].trim() : null);
+
+  const frameRangeMatch = combinedCmd.match(/--frames[=\s]+([\d]+-[\d]+)/i);
+  const frameRange = t.frameRange || (frameRangeMatch ? frameRangeMatch[1] : null);
+
+  let bundlePct = t.bundlePct ?? null;
+  const bundleMatches = cleanLog.match(/Bundling\s+(\d+)%/gi);
+  if (bundlePct == null && bundleMatches?.length) {
+    const last = bundleMatches[bundleMatches.length - 1].match(/(\d+)/);
+    if (last) bundlePct = Number(last[1]);
+  }
+
+  const fmtMatch = combinedCmd.match(/--image-format[=\s]+([A-Za-z0-9]+)/i);
+  const jqMatch = combinedCmd.match(/--jpeg-quality[=\s]+(\d+)/i);
+  const isSeq = /--sequence\b/i.test(combinedCmd);
+  const imageFormat = t.imageFormat || (fmtMatch ? `${fmtMatch[1]}${jqMatch ? ` q${jqMatch[1]}` : ''}${isSeq ? ' seq' : ''}` : (isSeq ? 'sequence' : null));
+
+  const crfMatch = combinedCmd.match(/--crf[=\s]+([\d.]+)/i);
+  const timeoutMatch = combinedCmd.match(/--timeout[=\s]+(\d+)/i);
+  const codecCmdMatch = combinedCmd.match(/--codec[=\s]+([A-Za-z0-9_-]+)/i);
+  const codecLogMatch = cleanLog.match(/^Codec\s+([A-Za-z0-9_-]+)/im);
+  const targetCodec = t.encoder || codecLogMatch?.[1] || codecCmdMatch?.[1] || null;
+
+  return {
+    concurrency,
+    concSource: concSource || 'host',
+    glBackend,
+    composition,
+    frameRange,
+    bundlePct,
+    imageFormat,
+    crf: crfMatch ? crfMatch[1] : null,
+    timeoutMs: timeoutMatch ? Number(timeoutMatch[1]) : null,
+    targetCodec,
+    subCmd,
+  };
+}
+
 async function loadCapabilities() {
   const dot = document.getElementById('healthDot');
   const hostText = document.getElementById('hostText');
   try {
     const cap = await apiFetch('/api/capabilities');
+    cachedCapabilities = cap;
     dot.className = 'status-dot online';
     const ipList = cap.lanIps.map((i) => i.address).join(', ') || 'local';
     hostText.textContent = `${cap.hostname} (${ipList})`;
 
     document.getElementById('kpiCpu').textContent = `${cap.cpu.cores} Cores`;
     document.getElementById('kpiCpu').title = cap.cpu.model;
+    document.getElementById('kpiCpuModel').textContent = cap.cpu.model || 'Unknown CPU';
 
     const usedGB = Math.max(0, cap.memory.totalGB - cap.memory.freeGB);
     const usedPct = cap.memory.totalGB > 0 ? Math.min(100, Math.round((usedGB / cap.memory.totalGB) * 100)) : 0;
-    document.getElementById('kpiRam').textContent = `${cap.memory.freeGB} / ${cap.memory.totalGB} GB free`;
+    document.getElementById('kpiRam').textContent = `${cap.memory.freeGB} / ${cap.memory.totalGB} GB free (${usedPct}% used)`;
     document.getElementById('ramProgress').value = usedPct;
 
+    const primaryGpu = cap.gpus?.[0];
     const gpus = cap.gpus.map((g) => g.name).join(', ') || 'None';
     document.getElementById('kpiGpu').textContent = gpus;
+    document.getElementById('kpiGpuMeta').textContent = primaryGpu
+      ? `${primaryGpu.vramMB ? `${primaryGpu.vramMB} MB VRAM` : 'GPU'}${primaryGpu.driver ? ` • Driver ${primaryGpu.driver}` : ''}`
+      : 'No discrete GPU detected';
+    const glLabel = (cap.renderHints?.recommendedGl || 'angle').toUpperCase();
     document.getElementById('kpiEncoder').textContent =
-      `Encoder: ${cap.renderHints.recommendedEncoder} (${cap.tools.ffmpeg.nvenc ? 'NVENC' : 'CPU'})`;
+      `Encoder: ${cap.renderHints.recommendedEncoder} (${cap.tools.ffmpeg.nvenc ? 'NVENC' : 'CPU'}) • GL: ${glLabel}`;
 
-    document.getElementById('kpiQueue').textContent = `${cap.queue.active} / ${cap.queue.queued}`;
-    document.getElementById('kpiConc').textContent = `Max concurrency: ${cap.queue.maxConcurrent}`;
-
+    const recConc = cap.renderHints?.recommendedConcurrency ?? 1;
+    document.getElementById('kpiConc').textContent = `Worker: ${recConc}x • Queue Slots: ${cap.queue.maxConcurrent}`;
+    document.getElementById('kpiQueue').textContent = `Active: ${cap.queue.active} / Queued: ${cap.queue.queued}`;
     const cache = cap.npmCache || { entries: 0, totalMB: 0 };
+    document.getElementById('kpiGlDefault').textContent =
+      `VRAM Guard: ${cap.renderHints?.isLowVram ? 'Low-VRAM' : 'Standard'} • Cache: ${cache.entries} (${cache.totalMB} MB)`;
+
+    const ffVerShort = (cap.tools?.ffmpeg?.version || '').match(/ffmpeg version ([^\s]+)/i)?.[1] || (cap.tools?.ffmpeg?.available ? 'OK' : 'Missing');
+    document.getElementById('kpiToolchain').textContent =
+      `Node ${cap.tools?.node || '?'} • FFmpeg ${ffVerShort} • tar`;
+
     const resetBtn = document.getElementById('resetCacheBtn');
     const resetLabel = document.getElementById('resetCacheLabel');
     if (resetBtn.dataset.armed !== '1') {
@@ -185,6 +275,13 @@ async function loadCapabilities() {
       .join('');
     if (notesEl.innerHTML !== nextNotesHtml) {
       notesEl.innerHTML = nextNotesHtml;
+    }
+    if (cachedJobs.length) {
+      renderJobsList(true);
+      if (selectedJobId) {
+        const cur = cachedJobs.find((j) => j.id === selectedJobId);
+        if (cur) renderInspectorDetails(cur);
+      }
     }
   } catch (err) {
     dot.className = 'status-dot offline';
@@ -211,6 +308,7 @@ function updateJobKpis(jobs) {
 
 function buildQueueRowSummary(j) {
   const t = j.telemetry || {};
+  const d = deriveJobDetails(j, j.id === selectedJobId ? rawLogText : '');
   const isActive = ['queued', 'preparing', 'rendering'].includes(j.status);
 
   let stageCol = '';
@@ -221,13 +319,18 @@ function buildQueueRowSummary(j) {
     stageCol = t.stage === 'installing' ? 'Installing npm deps' : 'Extracting archive';
     progressBar = '<progress max="100" value="5" aria-label="Preparing job"></progress>';
   } else if (isActive) {
-    const frames = t.frameTotal
-      ? `${fmtNumber(t.frameCurrent ?? 0)} / ${fmtNumber(t.frameTotal)} f`
-      : (t.frameCurrent ? `${fmtNumber(t.frameCurrent)} f` : 'Rendering');
-    const pctVal = t.progressPct != null ? t.progressPct : 0;
-    const pctLabel = t.progressPct != null ? ` (${t.progressPct}%)` : '';
-    stageCol = `${frames}${pctLabel}`;
-    progressBar = `<progress max="100" value="${pctVal}" aria-label="Render progress ${pctVal}%"></progress>`;
+    if (t.frameTotal == null && t.frameCurrent == null && d.bundlePct != null) {
+      stageCol = `Bundling ${d.bundlePct}%`;
+      progressBar = `<progress max="100" value="${d.bundlePct}" aria-label="Bundling progress ${d.bundlePct}%"></progress>`;
+    } else {
+      const frames = t.frameTotal
+        ? `${fmtNumber(t.frameCurrent ?? 0)} / ${fmtNumber(t.frameTotal)} f`
+        : (t.frameCurrent ? `${fmtNumber(t.frameCurrent)} f` : 'Rendering');
+      const pctVal = t.progressPct != null ? t.progressPct : 0;
+      const pctLabel = t.progressPct != null ? ` (${t.progressPct}%)` : '';
+      stageCol = `${frames}${pctLabel}`;
+      progressBar = `<progress max="100" value="${pctVal}" aria-label="Render progress ${pctVal}%"></progress>`;
+    }
   } else {
     const primaryMedia = (j.outputs || []).find((o) => o.media?.width)?.media;
     const totalF = primaryMedia?.totalFrames ?? t.frameTotal ?? t.frameCurrent;
@@ -250,11 +353,12 @@ function buildQueueRowSummary(j) {
   let speedOrMediaHtml = '<div class="job-col-text">—</div>';
   if (isActive) {
     const chips = [];
+    if (d.concurrency != null) chips.push(['Conc', `${d.concurrency}x`]);
     if (t.renderFps) chips.push(['Render', `${t.renderFps} fps`]);
     else if (t.encodeFps) chips.push(['Encode', `${t.encodeFps} fps`]);
     if (t.encodeSpeed) chips.push(['Speed', t.encodeSpeed]);
     if (t.etaSec != null) chips.push(['ETA', fmtDurationMs(t.etaSec * 1000)]);
-    speedOrMediaHtml = chips.length ? renderKvChips(chips) : '<div class="job-col-text">Starting frame 1...</div>';
+    speedOrMediaHtml = chips.length ? renderKvChips(chips) : '<div class="job-col-text">Starting worker...</div>';
   } else if (j.outputs?.length) {
     const o = j.outputs.find((item) => item.media?.width) || j.outputs[0];
     const m = o.media;
@@ -275,7 +379,7 @@ function buildQueueRowSummary(j) {
     speedOrMediaHtml = `<div class="job-col-text">${escapeHtml(t.inputSpec)}</div>`;
   }
 
-  return { stageCol, progressBar, speedOrMediaHtml };
+  return { stageCol, progressBar, speedOrMediaHtml, derived: d };
 }
 
 function renderJobsList(force = false) {
@@ -299,7 +403,9 @@ function renderJobsList(force = false) {
       j.id, j.status, j.attempts, j.error, j.finishedAt,
       j.telemetry?.stage, j.telemetry?.frameCurrent, j.telemetry?.frameTotal,
       j.telemetry?.progressPct, j.telemetry?.renderFps, j.telemetry?.etaSec,
+      j.telemetry?.concurrency, j.telemetry?.glBackend, j.telemetry?.bundlePct,
       j.outputs?.length || 0,
+      cachedCapabilities?.renderHints?.recommendedConcurrency ?? null,
     ]),
   });
 
@@ -314,10 +420,11 @@ function renderJobsList(force = false) {
   list.innerHTML = filtered.map((j) => {
     const isActive = ['queued', 'preparing', 'rendering'].includes(j.status);
     const canRetry = ['failed', 'cancelled', 'completed'].includes(j.status);
-    const { stageCol, progressBar, speedOrMediaHtml } = buildQueueRowSummary(j);
+    const { stageCol, progressBar, speedOrMediaHtml, derived } = buildQueueRowSummary(j);
     const dl = j.outputs?.length
       ? `<a class="btn sm success" href="/api/jobs/${encodeURIComponent(j.id)}/download${tokenQuery()}" download>Download</a>`
       : '';
+    const envKeys = j.env && typeof j.env === 'object' ? Object.keys(j.env) : [];
     return `
       <div class="job-row ${selectedJobId === j.id ? 'selected' : ''}" data-job-id="${escapeHtml(j.id)}">
         <div class="job-primary">
@@ -329,6 +436,10 @@ function renderJobsList(force = false) {
           <div class="job-cmd-sub">
             <span class="kv-chip"><span class="kv-k">ID</span> <b>${escapeHtml(j.id)}</b></span>
             <span class="kv-chip"><span class="kv-k">Type</span> <b>${escapeHtml(j.type)}</b></span>
+            ${derived.concurrency != null ? `<span class="kv-chip"><span class="kv-k">Conc</span> <b>${derived.concurrency}x</b></span>` : ''}
+            ${derived.glBackend ? `<span class="kv-chip"><span class="kv-k">GL</span> <b>${escapeHtml(derived.glBackend)}</b></span>` : ''}
+            ${derived.frameRange ? `<span class="kv-chip"><span class="kv-k">Frames</span> <b>${escapeHtml(derived.frameRange)}</b></span>` : ''}
+            ${envKeys.length ? `<span class="kv-chip"><span class="kv-k">Env</span> <b>${envKeys.length} var</b></span>` : ''}
             <span class="kv-chip"><span class="kv-k">Cmd</span> <b>${escapeHtml(j.cmd || '(default)')}</b></span>
           </div>
           ${j.error ? `<div class="job-err-inline">${escapeHtml(j.error)}</div>` : ''}
@@ -358,7 +469,7 @@ function updateStageRail(job) {
   const order = ['extracting', 'installing', 'rendering', 'muxing', 'completed'];
   let activeIdx = order.indexOf(stage);
   if (stage === 'preparing' || stage === 'queued') activeIdx = 0;
-  if (stage === 'encoding') activeIdx = 2;
+  if (stage === 'encoding' || stage === 'bundling') activeIdx = 2;
   if (stage === 'probing') activeIdx = 4;
 
   const isFailed = job.status === 'failed' || job.status === 'cancelled';
@@ -380,6 +491,7 @@ function updateStageRail(job) {
 function renderInspectorDetails(job) {
   if (!job) return;
   const t = job.telemetry || {};
+  const d = deriveJobDetails(job, job.id === selectedJobId ? rawLogText : '');
   const primaryOutput = (job.outputs || []).find((o) => o.media?.width) || job.outputs?.[0];
   const primaryMedia = primaryOutput?.media;
 
@@ -387,7 +499,8 @@ function renderInspectorDetails(job) {
     ['Job', job.name],
     ['ID', `#${job.id}`],
     ['Status', job.status.toUpperCase()],
-  ]);
+    d.concurrency != null ? ['Conc', `${d.concurrency}x`] : null,
+  ].filter(Boolean));
 
   const delBtn = document.getElementById('inspDeleteBtn');
   const isActive = ['queued', 'preparing', 'rendering'].includes(job.status);
@@ -406,6 +519,8 @@ function renderInspectorDetails(job) {
     framesEl.textContent = `${fmtNumber(fCur)} / ${fmtNumber(fTot)}`;
   } else if (fCur != null) {
     framesEl.textContent = `${fmtNumber(fCur)} frames`;
+  } else if (isActive && d.bundlePct != null) {
+    framesEl.textContent = `Bundling ${d.bundlePct}%`;
   } else {
     framesEl.textContent = job.status === 'completed' ? 'Complete' : '0 / ? frames';
   }
@@ -417,6 +532,7 @@ function renderInspectorDetails(job) {
     pctSub.innerHTML = renderKvChips([
       ['Progress', '100%'],
       fTot ? ['Total', `${fmtNumber(fTot)} frames`] : null,
+      d.frameRange ? ['Range', d.frameRange] : null,
     ].filter(Boolean));
   } else if (t.progressPct != null) {
     bar.value = t.progressPct;
@@ -424,14 +540,25 @@ function renderInspectorDetails(job) {
     pctSub.innerHTML = renderKvChips([
       ['Progress', `${t.progressPct}%`],
       rem != null ? ['Remaining', `${rem} frames`] : null,
+      d.frameRange ? ['Range', d.frameRange] : null,
       ['Stage', t.stage || job.status],
+    ].filter(Boolean));
+  } else if (isActive && d.bundlePct != null) {
+    bar.value = d.bundlePct;
+    pctSub.innerHTML = renderKvChips([
+      ['Bundle', `${d.bundlePct}%`],
+      d.frameRange ? ['Range', d.frameRange] : null,
+      ['Stage', 'bundling'],
     ].filter(Boolean));
   } else {
     bar.value = job.status === 'rendering' ? 1 : 0;
-    pctSub.innerHTML = renderKvChips([['Stage', t.stage || job.status]]);
+    pctSub.innerHTML = renderKvChips([
+      ['Stage', t.stage || job.status],
+      d.frameRange ? ['Range', d.frameRange] : null,
+    ].filter(Boolean));
   }
 
-  // 2. Throughput & Speed
+  // 2. Throughput & Concurrency
   const fpsEl = document.getElementById('telFps');
   const speedEl = document.getElementById('telSpeed');
   const avgRenderFps = t.renderFps ?? (
@@ -444,14 +571,18 @@ function renderInspectorDetails(job) {
     fpsEl.textContent = `${t.encodeFps} encode fps`;
   } else if (primaryMedia?.fps) {
     fpsEl.textContent = `${primaryMedia.fps} target fps`;
+  } else if (d.concurrency != null) {
+    fpsEl.textContent = `${d.concurrency}x worker`;
   } else {
     fpsEl.textContent = '—';
   }
 
   const speedChips = [];
+  if (d.concurrency != null) speedChips.push(['Concurrency', `${d.concurrency}x`]);
+  if (d.glBackend) speedChips.push(['GL', d.glBackend]);
   if (t.encodeFps) speedChips.push(['Encode', `${t.encodeFps} fps`]);
   if (t.encodeSpeed) speedChips.push(['Speed', t.encodeSpeed]);
-  speedEl.innerHTML = speedChips.length ? renderKvChips(speedChips) : 'Waiting for encoder metrics';
+  speedEl.innerHTML = speedChips.length ? renderKvChips(speedChips) : 'Waiting for metrics';
 
   // 3. Video Stream & Codec
   const streamEl = document.getElementById('telStream');
@@ -459,12 +590,17 @@ function renderInspectorDetails(job) {
   if (primaryMedia?.width && primaryMedia?.height) {
     const aspect = fmtAspect(primaryMedia.width, primaryMedia.height);
     streamEl.textContent = `${primaryMedia.width}×${primaryMedia.height}${aspect ? ` (${aspect})` : ''}`;
+  } else if (t.inputSpec) {
+    streamEl.textContent = t.inputSpec;
+  } else if (d.composition || d.imageFormat) {
+    streamEl.textContent = [d.composition, d.imageFormat].filter(Boolean).join(' • ');
   } else {
-    streamEl.textContent = t.inputSpec || '—';
+    streamEl.textContent = '—';
   }
   const brChips = [];
   if (primaryMedia?.fps) brChips.push(['FPS', primaryMedia.fps]);
-  if (primaryMedia?.videoCodec || t.encoder) brChips.push(['Codec', primaryMedia?.videoCodec || t.encoder]);
+  if (primaryMedia?.videoCodec || d.targetCodec) brChips.push(['Codec', primaryMedia?.videoCodec || d.targetCodec]);
+  if (d.crf) brChips.push(['CRF', d.crf]);
   if (primaryMedia?.durationSec) brChips.push(['Length', `${primaryMedia.durationSec}s`]);
   if (primaryMedia?.bitrateKbps) brChips.push(['Bitrate', `${fmtNumber(primaryMedia.bitrateKbps)} kbps`]);
   else if (t.bitrate) brChips.push(['Bitrate', t.bitrate]);
@@ -495,12 +631,39 @@ function renderInspectorDetails(job) {
   attEl.innerHTML = renderKvChips(attChips);
 
   // 5. Full Structured Spec Table
-  document.getElementById('specRenderer').textContent =
-    t.renderer || 'Headless Chrome / FFmpeg (GT 710 ANGLE host)';
+  const queueMax = cachedCapabilities?.queue?.maxConcurrent ?? 1;
+  document.getElementById('specConcurrency').innerHTML = renderKvChips([
+    ['Render Workers', d.concurrency != null ? `${d.concurrency}x (${d.concSource})` : 'Default'],
+    ['Queue Slots', `${queueMax} parallel job`],
+    ['GL Backend', d.glBackend || 'angle'],
+  ]);
+
+  const gpuInfo = cachedCapabilities?.gpus?.[0];
+  const defaultRenderer = gpuInfo
+    ? `${gpuInfo.name}${gpuInfo.vramMB ? ` (${gpuInfo.vramMB} MB)` : ''} • ${(d.glBackend || 'angle').toUpperCase()}`
+    : 'Headless Chrome / FFmpeg (ANGLE host)';
+  document.getElementById('specRenderer').textContent = t.renderer || defaultRenderer;
+
   document.getElementById('specCmd').innerHTML = renderKvChips([
     ['Command', job.cmd || '(default)'],
+    d.subCmd ? ['Executed', d.subCmd] : null,
+    d.composition ? ['Comp', d.composition] : null,
     job.outputFile ? ['Target', job.outputFile] : null,
   ].filter(Boolean));
+
+  const envFlagChips = [];
+  if (job.env && typeof job.env === 'object') {
+    for (const [k, v] of Object.entries(job.env)) {
+      envFlagChips.push([k, v]);
+    }
+  }
+  if (d.frameRange) envFlagChips.push(['Frames', d.frameRange]);
+  if (d.imageFormat) envFlagChips.push(['Format', d.imageFormat]);
+  if (d.crf) envFlagChips.push(['CRF', d.crf]);
+  if (d.timeoutMs) envFlagChips.push(['Timeout', `${Math.round(d.timeoutMs / 1000)}s`]);
+  document.getElementById('specEnvFlags').innerHTML = envFlagChips.length
+    ? renderKvChips(envFlagChips)
+    : 'Default host environment';
 
   const archChips = [];
   if (t.archiveName) archChips.push(['Archive', t.archiveName]);
@@ -808,6 +971,10 @@ window.openLogs = async function (jobId) {
   es.addEventListener('log', (e) => {
     const { text } = JSON.parse(e.data);
     appendRawLog(text);
+    const local = cachedJobs.find((j) => j.id === jobId) || job;
+    if (selectedJobId === jobId) {
+      renderInspectorDetails(local);
+    }
     if (document.getElementById('logDrawer').open) {
       renderLogBox();
     } else {

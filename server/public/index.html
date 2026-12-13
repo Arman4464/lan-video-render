@@ -51,23 +51,27 @@
         <div class="ticker-cell">
           <div class="ticker-label">Host CPU & Memory</div>
           <div class="ticker-val" id="kpiCpu">—</div>
+          <div class="ticker-sub" id="kpiCpuModel">—</div>
           <div class="ticker-sub" id="kpiRam">—</div>
           <progress id="ramProgress" class="meter" max="100" value="0" aria-label="Host memory usage"></progress>
         </div>
         <div class="ticker-cell">
-          <div class="ticker-label">GPU & Video Encoder</div>
+          <div class="ticker-label">GPU, VRAM & Video Encoder</div>
           <div class="ticker-val" id="kpiGpu">—</div>
+          <div class="ticker-sub" id="kpiGpuMeta">—</div>
           <div class="ticker-sub" id="kpiEncoder">—</div>
         </div>
         <div class="ticker-cell">
-          <div class="ticker-label">Active / Queued Slots</div>
-          <div class="ticker-val" id="kpiQueue">0 / 0</div>
-          <div class="ticker-sub" id="kpiConc">Max concurrency: 1</div>
+          <div class="ticker-label">Concurrency & Queue Slots</div>
+          <div class="ticker-val" id="kpiConc">—</div>
+          <div class="ticker-sub" id="kpiQueue">Active: 0 / Queued: 0</div>
+          <div class="ticker-sub" id="kpiGlDefault">—</div>
         </div>
         <div class="ticker-cell">
-          <div class="ticker-label">Session Output Record</div>
+          <div class="ticker-label">Toolchain & Output Record</div>
           <div class="ticker-val" id="kpiTotals">0 / 0</div>
           <div class="ticker-sub" id="kpiAvg">Avg render: —</div>
+          <div class="ticker-sub" id="kpiToolchain">—</div>
         </div>
       </section>
 
@@ -187,7 +191,7 @@
                 <div class="tel-sub tabular" id="telPctSub">—</div>
               </div>
               <div class="tel-cell">
-                <div class="tel-label">Throughput & Speed</div>
+                <div class="tel-label">Throughput & Concurrency</div>
                 <div class="tel-val tabular" id="telFps">—</div>
                 <div class="tel-sub tabular" id="telSpeed">—</div>
               </div>
@@ -206,8 +210,10 @@
             <!-- Structured Specification Table (Replaces log diving) -->
             <div class="spec-grid">
               <dl class="spec-table">
+                <div class="spec-row"><dt>Concurrency & Parallel</dt><dd id="specConcurrency" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>WebGL / GPU Renderer</dt><dd id="specRenderer" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>Command & Target</dt><dd id="specCmd" class="mono-dd">—</dd></div>
+                <div class="spec-row"><dt>Env & Render Flags</dt><dd id="specEnvFlags" class="mono-dd">—</dd></div>
                 <div class="spec-row"><dt>Archive & Inputs</dt><dd id="specArchive" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>Codec & Audio Stream</dt><dd id="specCodec" class="tabular">—</dd></div>
                 <div class="spec-row"><dt>npm Cache</dt><dd id="specCache" class="tabular">—</dd></div>

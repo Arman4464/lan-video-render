@@ -15,6 +15,13 @@ function createDefaultTelemetry(extras = {}) {
   return {
     stage: 'queued',
     renderer: null,
+    concurrency: null,
+    glBackend: null,
+    composition: null,
+    frameRange: null,
+    bundlePct: null,
+    imageFormat: null,
+    effectiveCmd: null,
     frameCurrent: null,
     frameTotal: null,
     progressPct: null,
@@ -40,6 +47,10 @@ function createDefaultTelemetry(extras = {}) {
     renderDurationMs: null,
     totalDurationMs: null,
   };
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 }
 
 function parseFraction(rateStr) {
@@ -426,12 +437,19 @@ export class RenderRunner extends EventEmitter {
   }
 
   sanitizeJob(job) {
+    const safeEnv = {};
+    if (job.env && typeof job.env === 'object') {
+      for (const [k, v] of Object.entries(job.env)) {
+        safeEnv[k] = /(token|secret|password|passwd|auth|key)/i.test(k) ? '***' : v;
+      }
+    }
     return {
       id: job.id,
       name: job.name,
       type: job.type,
       cmd: job.cmd,
       outputFile: job.outputFile,
+      env: safeEnv,
       inputFiles: job.inputFiles || [],
       status: job.status,
       attempts: job.attempts || 0,
@@ -537,15 +555,93 @@ export class RenderRunner extends EventEmitter {
     }
   }
 
+  _extractCommandHints(job, cmdText) {
+    if (!job.telemetry) job.telemetry = createDefaultTelemetry();
+    const t = job.telemetry;
+    const hints = this.capabilities?.renderHints || {};
+    const cmd = String(cmdText || '');
+    if (cmd && !t.effectiveCmd) t.effectiveCmd = cmd;
+
+    const concMatch = cmd.match(/--concurrency[=\s]+(\d+)|-threads\s+(\d+)/i);
+    if (concMatch) {
+      t.concurrency = Number(concMatch[1] || concMatch[2]);
+    } else if (t.concurrency == null) {
+      t.concurrency = Number(job.env?.LAN_RENDER_CONCURRENCY || hints.recommendedConcurrency || 1);
+    }
+
+    const glMatch = cmd.match(/--gl[=\s]+([A-Za-z0-9_-]+)/i);
+    if (glMatch) t.glBackend = glMatch[1];
+    else if (!t.glBackend) t.glBackend = job.env?.LAN_RENDER_GL || hints.recommendedGl || 'angle';
+
+    const framesMatch = cmd.match(/--frames[=\s]+([\d]+-[\d]+)/i);
+    if (framesMatch) t.frameRange = framesMatch[1];
+
+    const crfMatch = cmd.match(/--crf[=\s]+([\d.]+)/i);
+    if (crfMatch && !t.quantizer) t.quantizer = `crf ${crfMatch[1]}`;
+
+    const codecMatch = cmd.match(/--codec[=\s]+([A-Za-z0-9_-]+)/i);
+    if (codecMatch && !t.encoder) t.encoder = codecMatch[1];
+
+    const fmtMatch = cmd.match(/--image-format[=\s]+([A-Za-z0-9]+)/i);
+    const jqMatch = cmd.match(/--jpeg-quality[=\s]+(\d+)/i);
+    const isSeq = /--sequence\b/i.test(cmd);
+    if (fmtMatch) {
+      t.imageFormat = `${fmtMatch[1]}${jqMatch ? ` q${jqMatch[1]}` : ''}${isSeq ? ' seq' : ''}`;
+    } else if (isSeq && !t.imageFormat) {
+      t.imageFormat = 'sequence';
+    }
+  }
+
   _parseTelemetryChunk(job, rawText, renderStartMs, perfState) {
     if (!job.telemetry) job.telemetry = createDefaultTelemetry();
     const t = job.telemetry;
     let changed = false;
 
-    const lines = rawText.split(/\r?\n|\r/);
+    const lines = stripAnsi(rawText).split(/\r?\n|\r/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
+
+      const subCmdMatch = line.match(/^Running:\s+(.+)$/i);
+      if (subCmdMatch) {
+        t.effectiveCmd = subCmdMatch[1].trim();
+        this._extractCommandHints(job, t.effectiveCmd);
+        changed = true;
+      }
+
+      const bundleMatch = line.match(/^Bundling\s+(\d+)%/i);
+      if (bundleMatch) {
+        t.bundlePct = Math.min(100, Number(bundleMatch[1]));
+        if (!t.frameTotal && t.stage !== 'rendering') t.stage = 'bundling';
+        changed = true;
+      }
+
+      const compMatch = line.match(/^Composition\s+(.+)$/i);
+      if (compMatch) {
+        t.composition = compMatch[1].trim();
+        changed = true;
+      }
+
+      const logConcMatch = line.match(/^Concurrency\s+(\d+)x?$/i);
+      if (logConcMatch) {
+        t.concurrency = Number(logConcMatch[1]);
+        changed = true;
+      }
+
+      const logCodecMatch = line.match(/^Codec\s+([A-Za-z0-9_-]+)$/i);
+      if (logCodecMatch) {
+        t.encoder = logCodecMatch[1].trim();
+        changed = true;
+      }
+
+      const remEtaMatch = line.match(/time remaining:\s*(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?/i);
+      if (remEtaMatch && (remEtaMatch[1] || remEtaMatch[2] || remEtaMatch[3])) {
+        const hrs = Number(remEtaMatch[1] || 0);
+        const mins = Number(remEtaMatch[2] || 0);
+        const secs = Number(remEtaMatch[3] || 0);
+        t.etaSec = hrs * 3600 + mins * 60 + secs;
+        changed = true;
+      }
 
       const renMatch = line.match(/^Renderer:\s*(.+)$/i);
       if (renMatch) {
@@ -958,6 +1054,7 @@ export class RenderRunner extends EventEmitter {
       if (!replaced.includes(outPath)) {
         replaced = `${replaced} "${outPath}"`;
       }
+      this._extractCommandHints(job, replaced);
       return replaced;
     }
 
@@ -971,6 +1068,7 @@ export class RenderRunner extends EventEmitter {
         if (!/--gl[=\s]/.test(cmd)) cmd += ` --gl=${gl}`;
         if (!/--concurrency[=\s]/.test(cmd)) cmd += ` --concurrency=${conc}`;
       }
+      this._extractCommandHints(job, cmd);
       return cmd;
     }
 
@@ -987,6 +1085,7 @@ export class RenderRunner extends EventEmitter {
       cmd = cmd.replace(/\bh264_nvenc\b/gi, 'libx264');
       this._log(job, '[lan-render] GT 710 / no-NVENC mode: swapped h264_nvenc -> libx264');
     }
+    this._extractCommandHints(job, cmd);
     return cmd;
   }
 
