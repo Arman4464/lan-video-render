@@ -266,7 +266,10 @@ async function main() {
         // POST /api/cache/reset
         if (req.method === 'POST' && pathname === '/api/cache/reset') {
           try {
+            const caller = req.socket?.remoteAddress || 'unknown';
+            const ua = req.headers['user-agent'] || 'unknown';
             const result = runner.resetNpmCache();
+            console.log(`[lan-render] CACHE RESET by ${caller} (${ua}) -> removedEntries=${result.removedEntries}, freedMB=${result.freedMB}`);
             sendJson(res, 200, result);
           } catch (err) {
             sendJson(res, err.statusCode || 500, { error: err.message });
@@ -305,6 +308,9 @@ async function main() {
               }
             } catch { /* ignore */ }
           }
+          const caller = req.socket?.remoteAddress || 'unknown';
+          const ua = req.headers['user-agent'] || 'unknown';
+          console.log(`[lan-render] CLEANUP requested by ${caller} (${ua}) statuses=${JSON.stringify(statuses)} -> removed=${removed}, prunedUploads=${prunedUploads}`);
           sendJson(res, 200, { ok: true, removed, prunedUploads });
           return;
         }
@@ -525,31 +531,41 @@ async function main() {
               'Access-Control-Allow-Origin': '*',
             });
 
+            const safeSseWrite = (chunk) => {
+              if (res.writableEnded || res.destroyed) return false;
+              try {
+                res.write(chunk);
+                return true;
+              } catch {
+                return false;
+              }
+            };
+
             const existing = runner.readLogs(jobId, 0);
             if (existing?.text) {
-              res.write(`event: log\ndata: ${JSON.stringify({ text: existing.text })}\n\n`);
+              safeSseWrite(`event: log\ndata: ${JSON.stringify({ text: existing.text })}\n\n`);
             }
-            res.write(`event: status\ndata: ${JSON.stringify({ status: job.status })}\n\n`);
-            res.write(`event: telemetry\ndata: ${JSON.stringify({ telemetry: job.telemetry })}\n\n`);
+            safeSseWrite(`event: status\ndata: ${JSON.stringify({ status: job.status })}\n\n`);
+            safeSseWrite(`event: telemetry\ndata: ${JSON.stringify({ telemetry: job.telemetry })}\n\n`);
 
             if (['completed', 'failed', 'cancelled'].includes(job.status)) {
-              res.write(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
+              safeSseWrite(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
               res.end();
               return;
             }
 
             const onLog = (text) => {
-              res.write(`event: log\ndata: ${JSON.stringify({ text })}\n\n`);
+              safeSseWrite(`event: log\ndata: ${JSON.stringify({ text })}\n\n`);
             };
             const onTelemetry = (telemetry) => {
-              res.write(`event: telemetry\ndata: ${JSON.stringify({ telemetry })}\n\n`);
+              safeSseWrite(`event: telemetry\ndata: ${JSON.stringify({ telemetry })}\n\n`);
             };
             const onStatus = (status) => {
-              res.write(`event: status\ndata: ${JSON.stringify({ status })}\n\n`);
+              safeSseWrite(`event: status\ndata: ${JSON.stringify({ status })}\n\n`);
               if (['completed', 'failed', 'cancelled'].includes(status)) {
-                res.write(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
+                safeSseWrite(`event: done\ndata: ${JSON.stringify({ job: runner.getJob(jobId) })}\n\n`);
                 cleanup();
-                res.end();
+                if (!res.writableEnded) res.end();
               }
             };
             const cleanup = () => {
@@ -579,7 +595,10 @@ async function main() {
           }
 
           if (req.method === 'DELETE' && sub === '') {
+            const caller = req.socket?.remoteAddress || 'unknown';
+            const ua = req.headers['user-agent'] || 'unknown';
             const ok = runner.deleteJob(jobId);
+            console.log(`[lan-render] DELETE job=${jobId} by ${caller} (${ua}) -> ${ok ? 'deleted' : 'not_found'}`);
             if (!ok) return sendJson(res, 404, { error: 'Job not found' });
             return sendJson(res, 200, { ok: true });
           }
@@ -677,6 +696,14 @@ async function main() {
     console.log('');
   });
 }
+
+process.on('unhandledRejection', (err) => {
+  console.error('[lan-render] Unhandled promise rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[lan-render] Uncaught exception:', err);
+});
 
 main().catch((err) => {
   console.error('[lan-render] Fatal startup error:', err);

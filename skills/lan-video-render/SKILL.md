@@ -61,7 +61,11 @@ lan-render wait <jobId> --out ./out/final.mp4 --json
 lan-render ffmpeg --in input.mp4 --args "-i {in0} -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p {out}" --out ./rendered.mp4 --json
 ```
 
-## 6. Cleanup (Without Wiping `npm-cache`)
+## 6. Optional Manual Cleanup (Only When User Requests It)
+
+**Do NOT run `delete` or `cleanup` automatically after rendering or downloading.** Leave completed jobs on the host so the user can view stats, logs, and video previews on the Web UI.
+
+Only run these when the user explicitly asks to delete jobs (never wipes `npm-cache`):
 
 ```powershell
 # Delete one job + its uploaded archive

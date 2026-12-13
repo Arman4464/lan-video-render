@@ -54,15 +54,16 @@ function parseFraction(rateStr) {
   return Number.isFinite(n) && n > 0 ? +n.toFixed(2) : null;
 }
 
-function dirSizeBytes(dirPath) {
+async function dirSizeBytesAsync(dirPath) {
   if (!fs.existsSync(dirPath)) return 0;
   let total = 0;
   const stack = [dirPath];
+  let visitedDirs = 0;
   while (stack.length) {
     const cur = stack.pop();
     let entries;
     try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
+      entries = await fs.promises.readdir(cur, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -71,10 +72,18 @@ function dirSizeBytes(dirPath) {
       try {
         if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) stack.push(full);
-        else if (entry.isFile()) total += fs.statSync(full).size;
+        else if (entry.isFile()) {
+          const st = await fs.promises.stat(full);
+          total += st.size;
+        }
       } catch {
         // ignore transient file errors
       }
+    }
+    visitedDirs++;
+    // Yield periodically so directory walks over large node_modules caches never block HTTP/SSE.
+    if (visitedDirs % 40 === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
     }
   }
   return total;
@@ -100,10 +109,19 @@ export class RenderRunner extends EventEmitter {
     this._telemetryTimers = new Map();
     this._logBuffers = new Map();
     this._logFlushTimers = new Map();
+    this.npmCacheStatsPath = path.join(this.dataDir, 'npm-cache-stats.json');
+    this.trashDir = path.join(this.dataDir, '.trash');
+    this._npmCacheEntrySizes = new Map();
+    this._npmCacheScanPromise = null;
+    this._npmCacheGeneration = 0;
     this._npmCacheStats = null;
 
     this._loadJobs();
-    this._refreshNpmCacheStats();
+    this._loadNpmCacheStatsFast();
+    setImmediate(() => {
+      this._refreshNpmCacheStatsAsync().catch(() => {});
+      this._removePathBackground(this.trashDir);
+    });
   }
 
   _loadJobs() {
@@ -165,14 +183,35 @@ export class RenderRunner extends EventEmitter {
     fs.writeFileSync(this.dbPath, JSON.stringify(kept, null, 2));
   }
 
+  _removePathBackground(targetPath) {
+    if (!targetPath || !fs.existsSync(targetPath)) return;
+    fs.promises
+      .rm(targetPath, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
+      .catch((err) => {
+        console.warn(`[lan-render] Background cleanup warning (${targetPath}):`, err?.message || err);
+      });
+  }
+
+  _moveToTrashAndDelete(targetPath) {
+    if (!targetPath || !fs.existsSync(targetPath)) return;
+    try {
+      fs.mkdirSync(this.trashDir, { recursive: true });
+      const dest = path.join(
+        this.trashDir,
+        `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-${path.basename(targetPath)}`
+      );
+      fs.renameSync(targetPath, dest);
+      setImmediate(() => this._removePathBackground(dest));
+    } catch {
+      // Fallback to non-blocking background removal if rename fails (e.g. EXDEV or locked handle)
+      setImmediate(() => this._removePathBackground(targetPath));
+    }
+  }
+
   _removeJobFiles(job) {
     this._flushLog(job.id);
     if (job.jobRoot) {
-      try {
-        fs.rmSync(job.jobRoot, RM_RETRY_OPTS);
-      } catch {
-        // ignore if already deleted
-      }
+      this._moveToTrashAndDelete(job.jobRoot);
     }
     if (job.archivePath) {
       const stillReferenced = Array.from(this.jobs.values()).some(
@@ -196,15 +235,38 @@ export class RenderRunner extends EventEmitter {
     return set;
   }
 
-  _refreshNpmCacheStats() {
+  _loadNpmCacheStatsFast() {
+    try {
+      if (fs.existsSync(this.npmCacheStatsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.npmCacheStatsPath, 'utf8'));
+        if (parsed && typeof parsed.byEntry === 'object') {
+          for (const [key, val] of Object.entries(parsed.byEntry)) {
+            if (typeof val === 'number' && Number.isFinite(val)) {
+              this._npmCacheEntrySizes.set(key, val);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt cache stats file
+    }
+    return this._computeNpmCacheSummarySync();
+  }
+
+  _computeNpmCacheSummarySync() {
     if (!fs.existsSync(this.npmCacheDir)) {
       this._npmCacheStats = { entries: 0, totalBytes: 0, totalMB: 0 };
       return this._npmCacheStats;
     }
     const entries = fs.readdirSync(this.npmCacheDir, { withFileTypes: true }).filter((e) => e.isDirectory());
     let totalBytes = 0;
+    const present = new Set();
     for (const e of entries) {
-      totalBytes += dirSizeBytes(path.join(this.npmCacheDir, e.name));
+      present.add(e.name);
+      totalBytes += this._npmCacheEntrySizes.get(e.name) || 0;
+    }
+    for (const k of this._npmCacheEntrySizes.keys()) {
+      if (!present.has(k)) this._npmCacheEntrySizes.delete(k);
     }
     this._npmCacheStats = {
       entries: entries.length,
@@ -214,8 +276,58 @@ export class RenderRunner extends EventEmitter {
     return this._npmCacheStats;
   }
 
+  _saveNpmCacheStats() {
+    try {
+      const byEntry = {};
+      for (const [k, v] of this._npmCacheEntrySizes.entries()) byEntry[k] = v;
+      fs.writeFileSync(this.npmCacheStatsPath, JSON.stringify({ byEntry }, null, 2));
+    } catch {
+      // ignore disk write issues for optional stats cache
+    }
+  }
+
+  _refreshNpmCacheStatsAsync(invalidateHash = null) {
+    if (invalidateHash) this._npmCacheEntrySizes.delete(invalidateHash);
+    if (this._npmCacheScanPromise) return this._npmCacheScanPromise;
+
+    const gen = this._npmCacheGeneration;
+    this._npmCacheScanPromise = (async () => {
+      if (!fs.existsSync(this.npmCacheDir)) {
+        if (gen === this._npmCacheGeneration) {
+          this._npmCacheEntrySizes.clear();
+          this._npmCacheStats = { entries: 0, totalBytes: 0, totalMB: 0 };
+        }
+        return this._npmCacheStats;
+      }
+      const entries = (await fs.promises.readdir(this.npmCacheDir, { withFileTypes: true })).filter((e) =>
+        e.isDirectory()
+      );
+      if (gen !== this._npmCacheGeneration) return this._computeNpmCacheSummarySync();
+      const present = new Set(entries.map((e) => e.name));
+      for (const k of this._npmCacheEntrySizes.keys()) {
+        if (!present.has(k)) this._npmCacheEntrySizes.delete(k);
+      }
+      let changed = false;
+      for (const e of entries) {
+        if (gen !== this._npmCacheGeneration) return this._computeNpmCacheSummarySync();
+        if (!this._npmCacheEntrySizes.has(e.name)) {
+          const bytes = await dirSizeBytesAsync(path.join(this.npmCacheDir, e.name));
+          if (gen !== this._npmCacheGeneration) return this._computeNpmCacheSummarySync();
+          this._npmCacheEntrySizes.set(e.name, bytes);
+          changed = true;
+        }
+      }
+      if (changed && gen === this._npmCacheGeneration) this._saveNpmCacheStats();
+      return this._computeNpmCacheSummarySync();
+    })().finally(() => {
+      this._npmCacheScanPromise = null;
+    });
+
+    return this._npmCacheScanPromise;
+  }
+
   getNpmCacheStats() {
-    return this._npmCacheStats || this._refreshNpmCacheStats();
+    return this._npmCacheStats || this._computeNpmCacheSummarySync();
   }
 
   resetNpmCache() {
@@ -224,18 +336,25 @@ export class RenderRunner extends EventEmitter {
       err.statusCode = 409;
       throw err;
     }
-    const before = this._refreshNpmCacheStats();
+    this._npmCacheGeneration++;
+    const before = this._computeNpmCacheSummarySync();
     if (fs.existsSync(this.npmCacheDir)) {
       for (const entry of fs.readdirSync(this.npmCacheDir, { withFileTypes: true })) {
-        fs.rmSync(path.join(this.npmCacheDir, entry.name), RM_RETRY_OPTS);
+        this._moveToTrashAndDelete(path.join(this.npmCacheDir, entry.name));
       }
+    }
+    this._npmCacheEntrySizes.clear();
+    try {
+      fs.rmSync(this.npmCacheStatsPath, { force: true });
+    } catch {
+      // ignore
     }
     return {
       ok: true,
       removedEntries: before.entries,
       freedBytes: before.totalBytes,
       freedMB: before.totalMB,
-      npmCache: this._refreshNpmCacheStats(),
+      npmCache: this._computeNpmCacheSummarySync(),
     };
   }
 
@@ -812,7 +931,7 @@ export class RenderRunner extends EventEmitter {
       fs.renameSync(nmPath, cachedNm);
       fs.symlinkSync(cachedNm, nmPath, process.platform === 'win32' ? 'junction' : 'dir');
       this._log(job, `[lan-render] Cached node_modules under ${hash}`);
-      this._refreshNpmCacheStats();
+      this._refreshNpmCacheStatsAsync(hash).catch(() => {});
     }
   }
 

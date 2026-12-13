@@ -316,7 +316,7 @@ function getCliSchema() {
       '2. Submit project directory with `lan-render submit --dir <projectDir> --cmd "<cmd>" --out <local.mp4> --json` (or `--no-watch --json` for async).',
       '3. Poll/inspect structured progress & ffprobe specs with `lan-render inspect <jobId> --json` (no need to parse raw logs).',
       '4. Download finished output with `lan-render download <jobId> --out <local.mp4> --json`.',
-      '5. Delete completed job + uploaded archive with `lan-render delete <jobId> --json`, or bulk-clean finished jobs with `lan-render cleanup --json` (never deletes npm-cache).',
+      '5. Keep completed jobs on the host so the user can inspect telemetry and preview/replay videos in the Web UI. Do NOT run `lan-render delete` or `cleanup` automatically unless the user explicitly asks to delete jobs.',
     ],
     workerEnvVarsInjectedOnServer: {
       LAN_RENDER_WORKER: '1',
@@ -343,8 +343,8 @@ function getCliSchema() {
       download: { usage: 'lan-render download <jobId> [--out <local.mp4>] [--json]' },
       retry: { usage: 'lan-render retry <jobId> [--out <local.mp4>] [--no-watch] [--json]' },
       cancel: { usage: 'lan-render cancel <jobId> [--json]' },
-      delete: { usage: 'lan-render delete <jobId> [--json]', description: 'Delete job directory, upload archive, and metadata (keeps npm-cache)' },
-      cleanup: { usage: 'lan-render cleanup [--json]', description: 'Delete all finished jobs and orphaned upload archives (keeps npm-cache)' },
+      delete: { usage: 'lan-render delete <jobId> [--json]', description: 'Delete job directory, upload archive, and metadata (keeps npm-cache). Only run when explicitly asked by the user.' },
+      cleanup: { usage: 'lan-render cleanup [--json]', description: 'Delete all finished jobs and orphaned upload archives (keeps npm-cache). Only run when explicitly asked by the user.' },
       'cache-reset': { usage: 'lan-render cache-reset [--json]', description: 'Reset server data/npm-cache (requires no active/queued jobs)' },
     },
   };
