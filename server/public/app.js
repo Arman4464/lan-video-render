@@ -20,6 +20,7 @@ let lastQueueSignature = '';
 let pollTimer = null;
 let armTimers = new Map();
 let currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
+let previewRequestSeq = 0;
 
 function authHeaders(extra = {}) {
   const t = tokenInput.value.trim();
@@ -736,11 +737,15 @@ function renderInspectorDetails(job) {
   }
 }
 
-function setPreviewSource(jobId, outputObj, mode) {
+async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
   const video = document.getElementById('videoPreview');
   const origBtn = document.getElementById('previewOrigBtn');
   const smoothBtn = document.getElementById('previewSmoothBtn');
   const hint = document.getElementById('previewHint');
+
+  const reqSeq = ++previewRequestSeq;
+  const isSameTarget = currentPreview.jobId === jobId && currentPreview.fileName === outputObj.name;
+  const resumeTime = isSameTarget && Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
 
   currentPreview.jobId = jobId;
   currentPreview.fileName = outputObj.name;
@@ -755,15 +760,55 @@ function setPreviewSource(jobId, outputObj, mode) {
     : `${outputObj.url}${tokenQuery()}`;
 
   if (mode === 'smooth') {
+    smoothBtn.disabled = true;
+    smoothBtn.textContent = 'Building 720p...';
+    hint.textContent = 'Preparing 720p faststart preview on host (this may take several seconds)...';
+    try {
+      // Pre-warm/transcode on server before <video> opens Range requests so Chromium does not time out.
+      const probe = await fetch(nextSrc, { headers: authHeaders({ Range: 'bytes=0-1' }) });
+      if (!probe.ok) {
+        let errText = probe.statusText;
+        try {
+          const j = await probe.json();
+          if (j?.error) errText = j.error;
+        } catch { /* ignore */ }
+        throw new Error(errText || `HTTP ${probe.status}`);
+      }
+      await probe.arrayBuffer();
+    } catch (err) {
+      if (reqSeq !== previewRequestSeq) return;
+      smoothBtn.disabled = false;
+      smoothBtn.textContent = 'Smooth LAN Preview (720p)';
+      hint.textContent = `720p preview failed: ${err.message} (use Original or Download)`;
+      return;
+    }
+    if (reqSeq !== previewRequestSeq) return;
+    smoothBtn.disabled = false;
+    smoothBtn.textContent = 'Smooth LAN Preview (720p)';
     hint.textContent = 'Streaming 720p faststart preview (downloads remain full quality)';
-  } else if (outputObj.media?.bitrateKbps > 15000) {
-    hint.textContent = `High bitrate (${(outputObj.media.bitrateKbps / 1000).toFixed(1)} Mbps) — switch to 720p if lagging`;
   } else {
-    hint.textContent = '';
+    smoothBtn.disabled = false;
+    smoothBtn.textContent = 'Smooth LAN Preview (720p)';
+    if (outputObj.media?.bitrateKbps > 15000) {
+      hint.textContent = `High bitrate (${(outputObj.media.bitrateKbps / 1000).toFixed(1)} Mbps) — click Smooth LAN Preview (720p) if lagging`;
+    } else {
+      hint.textContent = '';
+    }
   }
 
-  if (video.getAttribute('src') !== nextSrc) {
+  if (forceReload || video.getAttribute('src') !== nextSrc) {
     video.src = nextSrc;
+    video.load();
+    if (resumeTime > 0.5) {
+      video.addEventListener('loadedmetadata', () => {
+        if (Number.isFinite(video.duration) && resumeTime < video.duration) {
+          video.currentTime = resumeTime;
+        }
+      }, { once: true });
+    }
+    if (forceReload) {
+      video.play().catch(() => {});
+    }
   }
 }
 
@@ -1018,17 +1063,14 @@ document.getElementById('previewOrigBtn').addEventListener('click', () => {
   if (!currentPreview.jobId) return;
   const job = cachedJobs.find((j) => j.id === currentPreview.jobId);
   const mp4 = job?.outputs?.find((o) => o.name === currentPreview.fileName);
-  if (mp4) setPreviewSource(job.id, mp4, 'original');
+  if (mp4) setPreviewSource(job.id, mp4, 'original', true);
 });
 
 document.getElementById('previewSmoothBtn').addEventListener('click', () => {
   if (!currentPreview.jobId) return;
   const job = cachedJobs.find((j) => j.id === currentPreview.jobId);
   const mp4 = job?.outputs?.find((o) => o.name === currentPreview.fileName);
-  if (mp4) {
-    document.getElementById('previewHint').textContent = 'Preparing 720p faststart preview...';
-    setPreviewSource(job.id, mp4, 'smooth');
-  }
+  if (mp4) setPreviewSource(job.id, mp4, 'smooth', true);
 });
 
 document.getElementById('videoPreview').addEventListener('waiting', () => {

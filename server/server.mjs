@@ -632,16 +632,31 @@ async function main() {
             const previewDir = path.join(rawJob.jobRoot, 'preview');
             fs.mkdirSync(previewDir, { recursive: true });
             const previewPath = path.join(previewDir, `${fileName}.preview.mp4`);
+            const tmpPreviewPath = path.join(previewDir, `${fileName}.preview.part.mp4`);
 
-            if (!fs.existsSync(previewPath)) {
+            const hasValidPreview = (() => {
+              try {
+                return fs.existsSync(previewPath) && fs.statSync(previewPath).size > 1024;
+              } catch {
+                return false;
+              }
+            })();
+
+            if (!hasValidPreview) {
+              try {
+                if (fs.existsSync(previewPath)) fs.rmSync(previewPath, { force: true });
+              } catch {
+                // ignore
+              }
               let lock = previewLocks.get(previewPath);
               if (!lock) {
                 lock = execFileAsync(
                   'ffmpeg',
                   [
+                    '-nostdin',
                     '-y',
                     '-i', srcPath,
-                    '-vf', "scale='min(720,iw)':-2",
+                    '-vf', "scale='min(720,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     '-c:v', 'libx264',
                     '-preset', 'veryfast',
                     '-crf', '24',
@@ -649,10 +664,25 @@ async function main() {
                     '-c:a', 'aac',
                     '-b:a', '128k',
                     '-movflags', '+faststart',
-                    previewPath,
+                    tmpPreviewPath,
                   ],
                   { timeout: 180000, windowsHide: true, maxBuffer: 1024 * 1024 * 2 }
-                ).finally(() => previewLocks.delete(previewPath));
+                )
+                  .then(() => {
+                    if (!fs.existsSync(tmpPreviewPath) || fs.statSync(tmpPreviewPath).size === 0) {
+                      throw new Error('FFmpeg produced an empty preview file');
+                    }
+                    fs.renameSync(tmpPreviewPath, previewPath);
+                  })
+                  .catch((err) => {
+                    try {
+                      if (fs.existsSync(tmpPreviewPath)) fs.rmSync(tmpPreviewPath, { force: true });
+                    } catch {
+                      // ignore
+                    }
+                    throw err;
+                  })
+                  .finally(() => previewLocks.delete(previewPath));
                 previewLocks.set(previewPath, lock);
               }
               await lock;
