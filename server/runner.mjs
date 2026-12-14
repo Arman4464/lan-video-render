@@ -101,7 +101,7 @@ async function dirSizeBytesAsync(dirPath) {
 }
 
 export class RenderRunner extends EventEmitter {
-  constructor({ dataDir, maxConcurrent = 1, capabilities }) {
+  constructor({ dataDir, maxConcurrent = 1, capabilities, capabilitiesReady = null }) {
     super();
     this.dataDir = dataDir;
     this.jobsDir = path.join(dataDir, 'jobs');
@@ -109,6 +109,10 @@ export class RenderRunner extends EventEmitter {
     this.dbPath = path.join(dataDir, 'jobs.json');
     this.maxConcurrent = maxConcurrent;
     this.capabilities = capabilities;
+    this.capabilitiesReady = capabilitiesReady || Promise.resolve(capabilities);
+    this.stateVersion = 1;
+    this._savePending = false;
+    this._saveInFlight = false;
 
     fs.mkdirSync(this.jobsDir, { recursive: true });
     fs.mkdirSync(this.npmCacheDir, { recursive: true });
@@ -133,6 +137,11 @@ export class RenderRunner extends EventEmitter {
       this._refreshNpmCacheStatsAsync().catch(() => {});
       this._removePathBackground(this.trashDir);
     });
+  }
+
+  setCapabilities(cap) {
+    this.capabilities = cap;
+    this.capabilitiesReady = Promise.resolve(cap);
   }
 
   _loadJobs() {
@@ -181,6 +190,7 @@ export class RenderRunner extends EventEmitter {
   }
 
   _saveJobs() {
+    this.stateVersion++;
     const list = Array.from(this.jobs.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
@@ -191,7 +201,34 @@ export class RenderRunner extends EventEmitter {
       this.jobs.delete(oldJob.id);
       this._removeJobFiles(oldJob);
     }
-    fs.writeFileSync(this.dbPath, JSON.stringify(kept, null, 2));
+    this._latestDbJson = JSON.stringify(kept, null, 2);
+    if (!this._saveInFlight) {
+      this._drainDbSave();
+    } else {
+      this._savePending = true;
+    }
+  }
+
+  _drainDbSave() {
+    if (!this._latestDbJson) return;
+    this._saveInFlight = true;
+    const payload = this._latestDbJson;
+    this._savePending = false;
+    fs.promises
+      .writeFile(this.dbPath, payload)
+      .catch(() => {
+        try {
+          fs.writeFileSync(this.dbPath, payload);
+        } catch {
+          // ignore
+        }
+      })
+      .finally(() => {
+        this._saveInFlight = false;
+        if (this._savePending) {
+          this._drainDbSave();
+        }
+      });
   }
 
   _removePathBackground(targetPath) {
@@ -527,6 +564,7 @@ export class RenderRunner extends EventEmitter {
   }
 
   _emitTelemetry(job, immediate = false) {
+    this.stateVersion++;
     const key = job.id;
     if (immediate) {
       const pending = this._telemetryTimers.get(key);
@@ -1170,27 +1208,36 @@ export class RenderRunner extends EventEmitter {
       fs.copyFileSync(v.full, dest);
     }
 
-    // 3. Probe all outputs in outputDir with ffprobe
-    const finalOutputs = [];
+    // 3. Probe all outputs in outputDir with ffprobe in parallel
+    let finalOutputs = [];
     if (fs.existsSync(job.outputDir)) {
-      const entries = fs.readdirSync(job.outputDir, { withFileTypes: true }).filter((e) => e.isFile());
-      for (const entry of entries) {
-        const fullPath = path.join(job.outputDir, entry.name);
-        const stat = fs.statSync(fullPath);
-        const ext = path.extname(entry.name).toLowerCase();
-        const media = VIDEO_EXTS.has(ext) ? await this._probeOutputMedia(fullPath) : null;
-        finalOutputs.push({
-          name: entry.name,
-          size: stat.size,
-          url: `/api/jobs/${job.id}/files/${encodeURIComponent(entry.name)}`,
-          media,
-        });
-      }
+      const entries = (await fs.promises.readdir(job.outputDir, { withFileTypes: true })).filter((e) => e.isFile());
+      finalOutputs = await Promise.all(
+        entries.map(async (entry) => {
+          const fullPath = path.join(job.outputDir, entry.name);
+          const stat = await fs.promises.stat(fullPath);
+          const ext = path.extname(entry.name).toLowerCase();
+          const media = VIDEO_EXTS.has(ext) ? await this._probeOutputMedia(fullPath) : null;
+          return {
+            name: entry.name,
+            size: stat.size,
+            url: `/api/jobs/${job.id}/files/${encodeURIComponent(entry.name)}`,
+            media,
+          };
+        })
+      );
     }
     return finalOutputs;
   }
 
   async _runJob(job) {
+    if (this.capabilitiesReady) {
+      try {
+        await this.capabilitiesReady;
+      } catch {
+        // continue with baseline capabilities if probe failed
+      }
+    }
     const startTimeMs = Date.now();
     job.attempts = (job.attempts || 0) + 1;
     job.startedAt = job.startedAt || new Date().toISOString();

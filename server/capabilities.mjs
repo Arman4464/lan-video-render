@@ -1,4 +1,5 @@
 import os from 'node:os';
+import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -69,14 +70,16 @@ async function detectGpus() {
 }
 
 async function probeFfmpeg() {
-  const ver = await runCmd('ffmpeg', ['-version']);
-  if (!ver.ok) {
+  // Single ffmpeg call captures both version banner (stderr) and encoders list (stdout)
+  const enc = await runCmd('ffmpeg', ['-encoders']);
+  if (!enc.ok && !enc.stdout && !enc.stderr) {
     return { available: false, version: null, libx264: false, nvenc: false };
   }
-  const firstLine = ver.stdout.split(/\r?\n/)[0] || 'ffmpeg';
-  const enc = await runCmd('ffmpeg', ['-hide_banner', '-encoders']);
-  const hasX264 = enc.ok && /\blibx264\b/.test(enc.stdout);
-  const listsNvenc = enc.ok && /\bh264_nvenc\b/.test(enc.stdout);
+  const combinedBanner = `${enc.stderr || ''}\n${enc.stdout || ''}`;
+  const verMatch = combinedBanner.match(/ffmpeg version[^\r\n]*/i);
+  const firstLine = verMatch ? verMatch[0].trim() : 'ffmpeg';
+  const hasX264 = /\blibx264\b/.test(enc.stdout || '');
+  const listsNvenc = /\bh264_nvenc\b/.test(enc.stdout || '');
 
   let nvencWorks = false;
   if (listsNvenc) {
@@ -105,7 +108,7 @@ async function probeFfmpeg() {
   }
 
   return {
-    available: true,
+    available: enc.ok || Boolean(verMatch),
     version: firstLine,
     libx264: hasX264,
     nvencListed: listsNvenc,
@@ -113,15 +116,73 @@ async function probeFfmpeg() {
   };
 }
 
-export async function detectCapabilities() {
+export function getFastBaselineCapabilities(cachePath = null) {
+  const cpus = os.cpus();
+  const cpuModel = cpus[0]?.model?.trim() || 'Unknown CPU';
+  const hostname = os.hostname();
+  const platform = `${os.platform()} ${os.arch()}`;
+  const totalMemGB = +(os.totalmem() / (1024 ** 3)).toFixed(2);
+  const freeMemGB = +(os.freemem() / (1024 ** 3)).toFixed(2);
+  const lanIps = getLanIps();
+
+  if (cachePath && fs.existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (
+        cached &&
+        cached.hostname === hostname &&
+        cached.platform === platform &&
+        cached.cpu?.model === cpuModel
+      ) {
+        return {
+          ...cached,
+          lanIps,
+          memory: { totalGB: totalMemGB, freeGB: freeMemGB },
+        };
+      }
+    } catch {
+      // ignore corrupt capabilities cache
+    }
+  }
+
+  return {
+    hostname,
+    platform,
+    lanIps,
+    cpu: { model: cpuModel, cores: cpus.length },
+    memory: { totalGB: totalMemGB, freeGB: freeMemGB },
+    gpus: [],
+    tools: {
+      node: process.version,
+      python: null,
+      tar: null,
+      ffmpeg: { available: false, version: null, libx264: false, nvenc: false },
+    },
+    renderHints: {
+      recommendedEncoder: 'libx264',
+      isLowVram: true,
+      recommendedConcurrency: 1,
+      recommendedGl: process.platform === 'win32' ? 'angle' : 'egl',
+      chromiumFlags: [
+        '--use-gl=angle',
+        '--use-angle=d3d11',
+        '--enable-webgl',
+        '--ignore-gpu-blocklist',
+        '--disable-dev-shm-usage',
+      ],
+      notes: [],
+    },
+  };
+}
+
+export async function detectCapabilities({ cachePath = null } = {}) {
   const cpus = os.cpus();
   const totalMemGB = +(os.totalmem() / (1024 ** 3)).toFixed(2);
   const freeMemGB = +(os.freemem() / (1024 ** 3)).toFixed(2);
 
-  const [gpus, ffmpeg, nodeRes, pythonRes, tarRes] = await Promise.all([
+  const [gpus, ffmpeg, pythonRes, tarRes] = await Promise.all([
     detectGpus(),
     probeFfmpeg(),
-    runCmd('node', ['-v']),
     runCmd('python', ['--version']),
     runCmd('tar', ['--version']),
   ]);
@@ -141,7 +202,7 @@ export async function detectCapabilities() {
     notes.push('NVENC unavailable; using CPU libx264 for video encoding.');
   }
 
-  return {
+  const result = {
     hostname: os.hostname(),
     platform: `${os.platform()} ${os.arch()}`,
     lanIps: getLanIps(),
@@ -155,7 +216,7 @@ export async function detectCapabilities() {
     },
     gpus,
     tools: {
-      node: nodeRes.ok ? nodeRes.stdout : null,
+      node: process.version,
       python: pythonRes.ok ? (pythonRes.stdout || pythonRes.stderr) : null,
       tar: tarRes.ok ? tarRes.stdout.split(/\r?\n/)[0] : null,
       ffmpeg,
@@ -177,4 +238,13 @@ export async function detectCapabilities() {
       notes,
     },
   };
+
+  if (cachePath) {
+    try {
+      await fs.promises.writeFile(cachePath, JSON.stringify(result, null, 2));
+    } catch {
+      // ignore optional cache write errors
+    }
+  }
+  return result;
 }

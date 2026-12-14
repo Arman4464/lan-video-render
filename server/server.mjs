@@ -3,15 +3,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { detectCapabilities } from './capabilities.mjs';
+import { detectCapabilities, getFastBaselineCapabilities } from './capabilities.mjs';
 import { RenderRunner } from './runner.mjs';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
 const previewLocks = new Map();
 const MAX_INLINE_RANGE_BYTES = 4 * 1024 * 1024; // Cap open-ended <video> Range responses to 4 MB chunks
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json', '.svg']);
+const staticCache = new Map();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -42,14 +46,120 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2',
 };
 
-function sendJson(res, status, data) {
-  const body = JSON.stringify(data, null, 2);
+function sendJson(res, status, data, extraHeaders = {}) {
+  const json = JSON.stringify(data);
+  const buf = Buffer.from(json, 'utf8');
+  const acceptEnc = res._acceptEncoding || '';
+  if (buf.length >= 1024 && /\bgzip\b/i.test(acceptEnc)) {
+    gzipAsync(buf, { level: 6 })
+      .then((gz) => {
+        if (res.writableEnded) return;
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Encoding': 'gzip',
+          'Content-Length': gz.length,
+          Vary: 'Accept-Encoding',
+          'Access-Control-Allow-Origin': '*',
+          ...extraHeaders,
+        });
+        res.end(gz);
+      })
+      .catch(() => {
+        if (res.writableEnded) return;
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': buf.length,
+          'Access-Control-Allow-Origin': '*',
+          ...extraHeaders,
+        });
+        res.end(buf);
+      });
+    return;
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
+    'Content-Length': buf.length,
     'Access-Control-Allow-Origin': '*',
+    ...extraHeaders,
   });
-  res.end(body);
+  res.end(buf);
+}
+
+function getOrLoadStaticAsset(filePath) {
+  const cached = staticCache.get(filePath);
+  if (cached) return cached;
+  if (!fs.existsSync(filePath)) return null;
+  const stat = fs.statSync(filePath);
+  if (stat.isDirectory()) return null;
+  const raw = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const compressible = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 512;
+  const entry = {
+    raw,
+    gz: compressible ? zlib.gzipSync(raw, { level: 6 }) : null,
+    br: compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null,
+    contentType: MIME_TYPES[ext] || 'application/octet-stream',
+    etag: `W/"${stat.size}-${Math.round(stat.mtimeMs)}"`,
+    cacheControl: ext === '.woff2' || ext === '.png' ? 'public, max-age=604800, immutable' : 'no-cache',
+  };
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+function preloadStaticAssets() {
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) getOrLoadStaticAsset(full);
+    }
+  };
+  walk(PUBLIC_DIR);
+  try {
+    fs.watch(PUBLIC_DIR, { recursive: true }, () => {
+      staticCache.clear();
+    });
+  } catch {
+    // fs.watch recursive unsupported fallback
+  }
+}
+
+function serveStaticCached(req, res, filePath) {
+  const entry = getOrLoadStaticAsset(filePath);
+  if (!entry) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
+    return;
+  }
+  const headers = {
+    'Content-Type': entry.contentType,
+    ETag: entry.etag,
+    'Cache-Control': entry.cacheControl,
+    'Access-Control-Allow-Origin': '*',
+    Vary: 'Accept-Encoding',
+  };
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  const acceptEnc = req.headers['accept-encoding'] || '';
+  let payload = entry.raw;
+  if (entry.br && /\bbr\b/i.test(acceptEnc)) {
+    payload = entry.br;
+    headers['Content-Encoding'] = 'br';
+  } else if (entry.gz && /\bgzip\b/i.test(acceptEnc)) {
+    payload = entry.gz;
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = payload.length;
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(payload);
 }
 
 function isAuthorized(req, urlObj) {
@@ -211,15 +321,29 @@ function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = 
 }
 
 async function main() {
-  console.log('[lan-render] Detecting hardware and encoder capabilities...');
-  const capabilities = await detectCapabilities();
-  const runner = new RenderRunner({
+  const CAP_CACHE_PATH = path.join(DATA_DIR, 'capabilities-cache.json');
+  let capabilities = getFastBaselineCapabilities(CAP_CACHE_PATH);
+  let capabilitiesProbed = Boolean(capabilities.tools?.ffmpeg?.version && capabilities.gpus?.length);
+  let runner = null;
+
+  const capPromise = detectCapabilities({ cachePath: CAP_CACHE_PATH })
+    .then((fresh) => {
+      capabilities = fresh;
+      capabilitiesProbed = true;
+      if (runner) runner.setCapabilities(fresh);
+      return fresh;
+    })
+    .catch(() => capabilities);
+
+  runner = new RenderRunner({
     dataDir: DATA_DIR,
     maxConcurrent: MAX_CONCURRENT,
     capabilities,
+    capabilitiesReady: capPromise,
   });
 
   const server = http.createServer(async (req, res) => {
+    res._acceptEncoding = req.headers['accept-encoding'] || '';
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = urlObj.pathname;
 
@@ -255,6 +379,9 @@ async function main() {
 
         // GET /api/capabilities
         if (req.method === 'GET' && pathname === '/api/capabilities') {
+          if (!capabilitiesProbed) {
+            await capPromise;
+          }
           sendJson(res, 200, {
             ...capabilities,
             memory: {
@@ -287,7 +414,17 @@ async function main() {
 
         // GET /api/jobs
         if (req.method === 'GET' && pathname === '/api/jobs') {
-          sendJson(res, 200, { jobs: runner.listJobs() });
+          const etag = `W/"jobs-${runner.stateVersion}"`;
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, {
+              ETag: etag,
+              'Cache-Control': 'no-cache',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end();
+            return;
+          }
+          sendJson(res, 200, { jobs: runner.listJobs() }, { ETag: etag, 'Cache-Control': 'no-cache' });
           return;
         }
 
@@ -666,7 +803,8 @@ async function main() {
                     '-i', srcPath,
                     '-vf', "scale='min(720,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     '-c:v', 'libx264',
-                    '-preset', 'veryfast',
+                    '-preset', 'superfast',
+                    '-threads', '0',
                     '-crf', '24',
                     '-pix_fmt', 'yuv420p',
                     '-c:a', 'aac',
@@ -710,32 +848,38 @@ async function main() {
       return;
     }
 
-    // Static Web UI routes
+    // Static Web UI routes (RAM + pre-compressed br/gzip + fs.watch invalidation)
     let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const targetPath = path.resolve(PUBLIC_DIR, relPath);
-    if (!targetPath.startsWith(PUBLIC_DIR) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    if (!targetPath.startsWith(PUBLIC_DIR)) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
       return;
     }
-    serveFileWithRange(req, res, targetPath, null, true);
+    serveStaticCached(req, res, targetPath);
   });
 
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
   server.listen(PORT, HOST, () => {
+    setImmediate(() => preloadStaticAssets());
     console.log(`\n[lan-render] Render Server listening on http://${HOST}:${PORT}`);
     for (const ip of capabilities.lanIps) {
       console.log(`  -> LAN URL (${ip.interface}): http://${ip.address}:${PORT}`);
     }
     console.log(`  -> CPU: ${capabilities.cpu.model} (${capabilities.cpu.cores} cores)`);
     console.log(`  -> RAM: ${capabilities.memory.totalGB} GB`);
-    console.log(`  -> GPU: ${capabilities.gpus.map((g) => g.name).join(', ') || 'None detected'}`);
-    console.log(
-      `  -> FFmpeg: ${capabilities.tools.ffmpeg.available ? 'OK' : 'MISSING'} | Encoder: ${capabilities.renderHints.recommendedEncoder}`
-    );
-    if (capabilities.renderHints.notes.length) {
-      for (const n of capabilities.renderHints.notes) console.log(`  -> Note: ${n}`);
-    }
-    console.log('');
+    capPromise.then((fresh) => {
+      console.log(`  -> GPU: ${fresh.gpus.map((g) => g.name).join(', ') || 'None detected'}`);
+      console.log(
+        `  -> FFmpeg: ${fresh.tools.ffmpeg.available ? 'OK' : 'MISSING'} | Encoder: ${fresh.renderHints.recommendedEncoder}`
+      );
+      if (fresh.renderHints.notes.length) {
+        for (const n of fresh.renderHints.notes) console.log(`  -> Note: ${n}`);
+      }
+      console.log('');
+    });
   });
 }
 

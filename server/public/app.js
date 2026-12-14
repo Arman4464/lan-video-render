@@ -14,6 +14,12 @@ let currentFilter = 'all';
 let cachedJobs = [];
 let cachedCapabilities = null;
 let rawLogText = '';
+let rawLogLineCount = 0;
+let derivedLogState = { jobId: null, subCmd: null, concurrency: null, glBackend: null, composition: null, frameRange: null, bundlePct: null, imageFormat: null, crf: null, targetCodec: null };
+let logRenderRaf = 0;
+let inspRenderRaf = 0;
+let lastCapUiSig = '';
+let lastJobsEtag = '';
 let logMode = 'clean'; // 'clean' | 'raw'
 let logErrorsOnly = false;
 let lastQueueSignature = '';
@@ -154,23 +160,54 @@ function stripAnsiClient(text) {
   return String(text || '').replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 }
 
-function deriveJobDetails(job, logText = '') {
+function updateDerivedFromChunk(jobId, chunk) {
+  if (!chunk) return;
+  if (derivedLogState.jobId !== jobId) {
+    derivedLogState = { jobId, subCmd: null, concurrency: null, glBackend: null, composition: null, frameRange: null, bundlePct: null, imageFormat: null, crf: null, targetCodec: null };
+  }
+  const clean = stripAnsiClient(chunk);
+  const subCmdMatch = clean.match(/^Running:\s+(.+)$/m);
+  if (subCmdMatch) derivedLogState.subCmd = subCmdMatch[1].trim();
+  const cmdSource = derivedLogState.subCmd || clean;
+  const concM = cmdSource.match(/--concurrency[=\s]+(\d+)|-threads\s+(\d+)/i) || clean.match(/\bConcurrency\s+(\d+)x?\b/i);
+  if (concM) derivedLogState.concurrency = Number(concM[1] || concM[2]);
+  const glM = cmdSource.match(/--gl[=\s]+([A-Za-z0-9_-]+)/i);
+  if (glM) derivedLogState.glBackend = glM[1];
+  const compM = clean.match(/\bComposition\s+([^\r\n]+)/i);
+  if (compM) derivedLogState.composition = compM[1].trim();
+  const framesM = cmdSource.match(/--frames[=\s]+([\d]+-[\d]+)/i);
+  if (framesM) derivedLogState.frameRange = framesM[1];
+  const bundleMatches = clean.match(/Bundling\s+(\d+)%/gi);
+  if (bundleMatches?.length) {
+    const last = bundleMatches[bundleMatches.length - 1].match(/(\d+)/);
+    if (last) derivedLogState.bundlePct = Number(last[1]);
+  }
+  const fmtM = cmdSource.match(/--image-format[=\s]+([A-Za-z0-9]+)/i);
+  const jqM = cmdSource.match(/--jpeg-quality[=\s]+(\d+)/i);
+  const isSeq = /--sequence\b/i.test(cmdSource);
+  if (fmtM) derivedLogState.imageFormat = `${fmtM[1]}${jqM ? ` q${jqM[1]}` : ''}${isSeq ? ' seq' : ''}`;
+  else if (isSeq && !derivedLogState.imageFormat) derivedLogState.imageFormat = 'sequence';
+  const crfM = cmdSource.match(/--crf[=\s]+([\d.]+)/i);
+  if (crfM) derivedLogState.crf = crfM[1];
+  const codecM = cmdSource.match(/--codec[=\s]+([A-Za-z0-9_-]+)/i) || clean.match(/^Codec\s+([A-Za-z0-9_-]+)/im);
+  if (codecM) derivedLogState.targetCodec = codecM[1];
+}
+
+function deriveJobDetails(job) {
   const t = job?.telemetry || {};
   const hints = cachedCapabilities?.renderHints || {};
-  const cleanLog = stripAnsiClient(logText);
-  const subCmdMatch = cleanLog.match(/^Running:\s+(.+)$/m);
-  const subCmd = t.effectiveCmd && t.effectiveCmd !== job.cmd ? t.effectiveCmd : (subCmdMatch ? subCmdMatch[1].trim() : null);
+  const ld = derivedLogState.jobId === job?.id ? derivedLogState : null;
+  const subCmd = t.effectiveCmd && t.effectiveCmd !== job.cmd ? t.effectiveCmd : (ld?.subCmd || null);
   const combinedCmd = [job?.cmd || '', subCmd || ''].join(' ');
 
   let concurrency = t.concurrency ?? null;
   let concSource = t.concurrency != null ? 'telemetry' : null;
   const cmdConcMatch = combinedCmd.match(/--concurrency[=\s]+(\d+)|-threads\s+(\d+)/i);
-  const logConcMatch = cleanLog.match(/\bConcurrency\s+(\d+)x?\b/i);
   if (concurrency == null && cmdConcMatch) {
     concurrency = Number(cmdConcMatch[1] || cmdConcMatch[2]);
     concSource = 'cmd';
-  } else if (concurrency == null && logConcMatch) {
-    concurrency = Number(logConcMatch[1]);
+  } else if (concurrency == null && ld?.concurrency != null) {
+    concurrency = ld.concurrency;
     concSource = 'log';
   } else if (concurrency == null && job?.env?.LAN_RENDER_CONCURRENCY) {
     concurrency = Number(job.env.LAN_RENDER_CONCURRENCY);
@@ -180,35 +217,26 @@ function deriveJobDetails(job, logText = '') {
     concSource = 'host default';
   }
 
-  let glBackend = t.glBackend || null;
+  let glBackend = t.glBackend || ld?.glBackend || null;
   const glMatch = combinedCmd.match(/--gl[=\s]+([A-Za-z0-9_-]+)/i);
   if (!glBackend && glMatch) glBackend = glMatch[1];
   else if (!glBackend && job?.env?.LAN_RENDER_GL) glBackend = job.env.LAN_RENDER_GL;
   else if (!glBackend && hints.recommendedGl) glBackend = hints.recommendedGl;
 
-  const compMatch = cleanLog.match(/\bComposition\s+([^\r\n]+)/i);
-  const composition = t.composition || (compMatch ? compMatch[1].trim() : null);
-
+  const composition = t.composition || ld?.composition || null;
   const frameRangeMatch = combinedCmd.match(/--frames[=\s]+([\d]+-[\d]+)/i);
-  const frameRange = t.frameRange || (frameRangeMatch ? frameRangeMatch[1] : null);
-
-  let bundlePct = t.bundlePct ?? null;
-  const bundleMatches = cleanLog.match(/Bundling\s+(\d+)%/gi);
-  if (bundlePct == null && bundleMatches?.length) {
-    const last = bundleMatches[bundleMatches.length - 1].match(/(\d+)/);
-    if (last) bundlePct = Number(last[1]);
-  }
+  const frameRange = t.frameRange || ld?.frameRange || (frameRangeMatch ? frameRangeMatch[1] : null);
+  const bundlePct = t.bundlePct ?? ld?.bundlePct ?? null;
 
   const fmtMatch = combinedCmd.match(/--image-format[=\s]+([A-Za-z0-9]+)/i);
   const jqMatch = combinedCmd.match(/--jpeg-quality[=\s]+(\d+)/i);
   const isSeq = /--sequence\b/i.test(combinedCmd);
-  const imageFormat = t.imageFormat || (fmtMatch ? `${fmtMatch[1]}${jqMatch ? ` q${jqMatch[1]}` : ''}${isSeq ? ' seq' : ''}` : (isSeq ? 'sequence' : null));
+  const imageFormat = t.imageFormat || ld?.imageFormat || (fmtMatch ? `${fmtMatch[1]}${jqMatch ? ` q${jqMatch[1]}` : ''}${isSeq ? ' seq' : ''}` : (isSeq ? 'sequence' : null));
 
   const crfMatch = combinedCmd.match(/--crf[=\s]+([\d.]+)/i);
   const timeoutMatch = combinedCmd.match(/--timeout[=\s]+(\d+)/i);
   const codecCmdMatch = combinedCmd.match(/--codec[=\s]+([A-Za-z0-9_-]+)/i);
-  const codecLogMatch = cleanLog.match(/^Codec\s+([A-Za-z0-9_-]+)/im);
-  const targetCodec = t.encoder || codecLogMatch?.[1] || codecCmdMatch?.[1] || null;
+  const targetCodec = t.encoder || ld?.targetCodec || codecCmdMatch?.[1] || null;
 
   return {
     concurrency,
@@ -218,7 +246,7 @@ function deriveJobDetails(job, logText = '') {
     frameRange,
     bundlePct,
     imageFormat,
-    crf: crfMatch ? crfMatch[1] : null,
+    crf: ld?.crf || (crfMatch ? crfMatch[1] : null),
     timeoutMs: timeoutMatch ? Number(timeoutMatch[1]) : null,
     targetCodec,
     subCmd,
@@ -276,6 +304,14 @@ async function loadCapabilities() {
     const nextNotesHtml = (cap.renderHints.notes || [])
       .map((n) => `<div class="hw-note">${escapeHtml(n)}</div>`)
       .join('');
+    const capSig = JSON.stringify([
+      cap.hostname, cap.memory.freeGB, cap.queue, cap.npmCache,
+      cap.renderHints?.recommendedConcurrency, cap.renderHints?.recommendedGl,
+      cap.gpus?.[0]?.name, cap.tools?.ffmpeg?.version,
+    ]);
+    if (capSig === lastCapUiSig) return;
+    lastCapUiSig = capSig;
+
     if (notesEl.innerHTML !== nextNotesHtml) {
       notesEl.innerHTML = nextNotesHtml;
     }
@@ -311,7 +347,7 @@ function updateJobKpis(jobs) {
 
 function buildQueueRowSummary(j) {
   const t = j.telemetry || {};
-  const d = deriveJobDetails(j, j.id === selectedJobId ? rawLogText : '');
+  const d = deriveJobDetails(j);
   const isActive = ['queued', 'preparing', 'rendering'].includes(j.status);
 
   let stageCol = '';
@@ -494,7 +530,7 @@ function updateStageRail(job) {
 function renderInspectorDetails(job) {
   if (!job) return;
   const t = job.telemetry || {};
-  const d = deriveJobDetails(job, job.id === selectedJobId ? rawLogText : '');
+  const d = deriveJobDetails(job);
   const primaryOutput = (job.outputs || []).find((o) => o.media?.width) || job.outputs?.[0];
   const primaryMedia = primaryOutput?.media;
 
@@ -940,14 +976,39 @@ function renderLogBox() {
   const logBox = document.getElementById('logOutput');
   const formatted = formatDisplayedLog(rawLogText);
   logBox.textContent = formatted || (logErrorsOnly ? 'No matching errors or warnings.' : 'No log output yet.');
-  const lineCount = rawLogText ? rawLogText.split(/\r?\n/).length : 0;
-  document.getElementById('logCountBadge').textContent = `${fmtNumber(lineCount)} lines`;
+  document.getElementById('logCountBadge').textContent = `${fmtNumber(rawLogLineCount)} lines`;
   if (document.getElementById('autoScrollToggle').checked) {
     logBox.scrollTop = logBox.scrollHeight;
   }
 }
 
-function appendRawLog(chunk) {
+function scheduleLogRender() {
+  if (logRenderRaf) return;
+  logRenderRaf = requestAnimationFrame(() => {
+    logRenderRaf = 0;
+    if (document.getElementById('logDrawer').open) {
+      renderLogBox();
+    } else {
+      document.getElementById('logCountBadge').textContent = `${fmtNumber(rawLogLineCount)} lines`;
+    }
+  });
+}
+
+function scheduleInspRender(jobObj) {
+  if (inspRenderRaf) return;
+  inspRenderRaf = requestAnimationFrame(() => {
+    inspRenderRaf = 0;
+    if (selectedJobId === jobObj.id) {
+      renderInspectorDetails(jobObj);
+    }
+  });
+}
+
+function appendRawLog(jobId, chunk) {
+  updateDerivedFromChunk(jobId, chunk);
+  for (let i = 0; i < chunk.length; i++) {
+    if (chunk.charCodeAt(i) === 10) rawLogLineCount++;
+  }
   rawLogText += chunk;
   if (rawLogText.length > MAX_LOG_CHARS) {
     rawLogText = rawLogText.slice(rawLogText.length - MAX_LOG_CHARS);
@@ -961,6 +1022,8 @@ function resetInspector() {
   }
   selectedJobId = null;
   rawLogText = '';
+  rawLogLineCount = 0;
+  derivedLogState.jobId = null;
   lastInspOutputsSig = '';
   previewInFlightKey = null;
   previewRequestSeq++;
@@ -990,7 +1053,13 @@ function scheduleNextPoll() {
 
 async function loadJobs() {
   try {
-    const { jobs } = await apiFetch('/api/jobs');
+    const headers = authHeaders(lastJobsEtag ? { 'If-None-Match': lastJobsEtag } : {});
+    const res = await fetch('/api/jobs', { headers, cache: 'no-cache' });
+    if (res.status === 304) return;
+    if (!res.ok) return;
+    const etag = res.headers.get('etag');
+    if (etag) lastJobsEtag = etag;
+    const { jobs } = await res.json();
     cachedJobs = jobs;
     updateJobKpis(jobs);
     if (selectedJobId) {
@@ -1022,6 +1091,8 @@ window.openLogs = async function (jobId) {
   }
 
   rawLogText = '';
+  rawLogLineCount = 0;
+  derivedLogState.jobId = null;
   document.getElementById('inspEmpty').hidden = true;
   document.getElementById('inspBody').hidden = false;
   document.getElementById('copyLogBtn').disabled = false;
@@ -1037,17 +1108,10 @@ window.openLogs = async function (jobId) {
 
   es.addEventListener('log', (e) => {
     const { text } = JSON.parse(e.data);
-    appendRawLog(text);
+    appendRawLog(jobId, text);
     const local = cachedJobs.find((j) => j.id === jobId) || job;
-    if (selectedJobId === jobId) {
-      renderInspectorDetails(local);
-    }
-    if (document.getElementById('logDrawer').open) {
-      renderLogBox();
-    } else {
-      const lineCount = rawLogText ? rawLogText.split(/\r?\n/).length : 0;
-      document.getElementById('logCountBadge').textContent = `${fmtNumber(lineCount)} lines`;
-    }
+    scheduleInspRender(local);
+    scheduleLogRender();
   });
 
   es.addEventListener('telemetry', (e) => {
