@@ -21,6 +21,8 @@ let pollTimer = null;
 let armTimers = new Map();
 let currentPreview = { jobId: null, fileName: null, mode: 'original', waits: 0 };
 let previewRequestSeq = 0;
+let previewInFlightKey = null;
+let lastInspOutputsSig = '';
 
 function authHeaders(extra = {}) {
   const t = tokenInput.value.trim();
@@ -743,7 +745,13 @@ async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
   const smoothBtn = document.getElementById('previewSmoothBtn');
   const hint = document.getElementById('previewHint');
 
+  const nextKey = `${jobId}:${outputObj.name}:${mode}`;
+  if (!forceReload && previewInFlightKey === nextKey) {
+    return;
+  }
+
   const reqSeq = ++previewRequestSeq;
+  previewInFlightKey = nextKey;
   const isSameTarget = currentPreview.jobId === jobId && currentPreview.fileName === outputObj.name;
   const resumeTime = isSameTarget && Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
 
@@ -755,17 +763,18 @@ async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
   origBtn.classList.toggle('active', mode === 'original');
   smoothBtn.classList.toggle('active', mode === 'smooth');
 
+  const basePreviewUrl = `/api/jobs/${encodeURIComponent(jobId)}/preview/${encodeURIComponent(outputObj.name)}`;
   const nextSrc = mode === 'smooth'
-    ? `/api/jobs/${encodeURIComponent(jobId)}/preview/${encodeURIComponent(outputObj.name)}${tokenQuery()}`
+    ? `${basePreviewUrl}${tokenQuery()}`
     : `${outputObj.url}${tokenQuery()}`;
 
   if (mode === 'smooth') {
     smoothBtn.disabled = true;
     smoothBtn.textContent = 'Building 720p...';
-    hint.textContent = 'Preparing 720p faststart preview on host (this may take several seconds)...';
+    hint.textContent = 'Preparing 720p faststart preview on host...';
     try {
-      // Pre-warm/transcode on server before <video> opens Range requests so Chromium does not time out.
-      const probe = await fetch(nextSrc, { headers: authHeaders({ Range: 'bytes=0-1' }) });
+      const prepareUrl = `${basePreviewUrl}?prepare=1${tokenQuery('&')}`;
+      const probe = await fetch(prepareUrl, { headers: authHeaders({ Range: 'bytes=0-1' }) });
       if (!probe.ok) {
         let errText = probe.statusText;
         try {
@@ -777,6 +786,7 @@ async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
       await probe.arrayBuffer();
     } catch (err) {
       if (reqSeq !== previewRequestSeq) return;
+      previewInFlightKey = null;
       smoothBtn.disabled = false;
       smoothBtn.textContent = 'Smooth LAN Preview (720p)';
       hint.textContent = `720p preview failed: ${err.message} (use Original or Download)`;
@@ -785,14 +795,14 @@ async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
     if (reqSeq !== previewRequestSeq) return;
     smoothBtn.disabled = false;
     smoothBtn.textContent = 'Smooth LAN Preview (720p)';
-    hint.textContent = 'Streaming 720p faststart preview (downloads remain full quality)';
+    hint.textContent = 'Loading 720p faststart video stream...';
   } else {
     smoothBtn.disabled = false;
     smoothBtn.textContent = 'Smooth LAN Preview (720p)';
     if (outputObj.media?.bitrateKbps > 15000) {
       hint.textContent = `High bitrate (${(outputObj.media.bitrateKbps / 1000).toFixed(1)} Mbps) — click Smooth LAN Preview (720p) if lagging`;
     } else {
-      hint.textContent = '';
+      hint.textContent = 'Loading original video stream...';
     }
   }
 
@@ -809,7 +819,10 @@ async function setPreviewSource(jobId, outputObj, mode, forceReload = false) {
     if (forceReload) {
       video.play().catch(() => {});
     }
+  } else if (mode === 'smooth') {
+    hint.textContent = 'Streaming 720p faststart preview (downloads remain full quality)';
   }
+  previewInFlightKey = null;
 }
 
 function showInspectorOutputs(job) {
@@ -948,6 +961,9 @@ function resetInspector() {
   }
   selectedJobId = null;
   rawLogText = '';
+  lastInspOutputsSig = '';
+  previewInFlightKey = null;
+  previewRequestSeq++;
   document.getElementById('inspJobMeta').textContent = 'Select any job below';
   document.getElementById('copyLogBtn').disabled = true;
   document.getElementById('inspDeleteBtn').hidden = true;
@@ -983,6 +999,11 @@ async function loadJobs() {
         resetInspector();
       } else {
         renderInspectorDetails(current);
+        const nextOutSig = JSON.stringify((current.outputs || []).map((o) => [o.name, o.size]));
+        if (nextOutSig !== lastInspOutputsSig) {
+          lastInspOutputsSig = nextOutSig;
+          showInspectorOutputs(current);
+        }
       }
     }
     renderJobsList();
@@ -1007,6 +1028,7 @@ window.openLogs = async function (jobId) {
   document.getElementById('logDrawer').open = false;
 
   const { job } = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+  lastInspOutputsSig = JSON.stringify((job.outputs || []).map((o) => [o.name, o.size]));
   renderInspectorDetails(job);
   showInspectorOutputs(job);
 
@@ -1073,6 +1095,15 @@ document.getElementById('previewSmoothBtn').addEventListener('click', () => {
   if (mp4) setPreviewSource(job.id, mp4, 'smooth', true);
 });
 
+document.getElementById('videoPreview').addEventListener('loadeddata', () => {
+  const hint = document.getElementById('previewHint');
+  if (currentPreview.mode === 'smooth') {
+    hint.textContent = 'Streaming 720p faststart preview (downloads remain full quality)';
+  } else if (/Loading original/i.test(hint.textContent)) {
+    hint.textContent = '';
+  }
+});
+
 document.getElementById('videoPreview').addEventListener('waiting', () => {
   currentPreview.waits++;
   if (currentPreview.mode === 'original' && currentPreview.waits >= 2) {
@@ -1080,8 +1111,12 @@ document.getElementById('videoPreview').addEventListener('waiting', () => {
   }
 });
 
-document.getElementById('videoPreview').addEventListener('error', () => {
-  document.getElementById('previewHint').textContent = 'Playback failed in browser — use Download button below';
+document.getElementById('videoPreview').addEventListener('error', (e) => {
+  const v = e.currentTarget;
+  const codeMap = { 1: 'ABORTED', 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' };
+  const code = v.error?.code ? ` (${codeMap[v.error.code] || `ERR_${v.error.code}`})` : '';
+  document.getElementById('previewHint').textContent =
+    `Playback failed${code} — try Smooth LAN Preview (720p) or Download`;
 });
 
 window.cancelJob = async function (jobId) {

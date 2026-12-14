@@ -181,6 +181,10 @@ function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = 
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Content-Length': end - start + 1,
       });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
       const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
       res.on('close', () => stream.destroy());
       stream.on('error', () => {
@@ -193,6 +197,10 @@ function serveFileWithRange(req, res, filePath, downloadName = null, isStatic = 
   }
 
   res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
   const stream = fs.createReadStream(filePath);
   res.on('close', () => stream.destroy());
   stream.on('error', () => {
@@ -603,7 +611,7 @@ async function main() {
             return sendJson(res, 200, { ok: true });
           }
 
-          if (req.method === 'GET' && sub === 'download') {
+          if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'download') {
             const rawJob = runner.getRawJob(jobId);
             if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
             const primary =
@@ -613,7 +621,7 @@ async function main() {
             return serveFileWithRange(req, res, path.join(rawJob.outputDir, primary.name), primary.name);
           }
 
-          if (req.method === 'GET' && sub.startsWith('files/')) {
+          if ((req.method === 'GET' || req.method === 'HEAD') && sub.startsWith('files/')) {
             const rawJob = runner.getRawJob(jobId);
             if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
             const fileName = path.basename(decodeURIComponent(sub.slice('files/'.length)));
@@ -622,7 +630,7 @@ async function main() {
             return serveFileWithRange(req, res, filePath, download);
           }
 
-          if (req.method === 'GET' && sub.startsWith('preview/')) {
+          if ((req.method === 'GET' || req.method === 'HEAD') && sub.startsWith('preview/')) {
             const rawJob = runner.getRawJob(jobId);
             if (!rawJob) return sendJson(res, 404, { error: 'Job not found' });
             const fileName = path.basename(decodeURIComponent(sub.slice('preview/'.length)));
@@ -686,6 +694,10 @@ async function main() {
                 previewLocks.set(previewPath, lock);
               }
               await lock;
+            }
+            if (urlObj.searchParams.get('prepare') === '1') {
+              const st = fs.statSync(previewPath);
+              return sendJson(res, 200, { ok: true, ready: true, size: st.size });
             }
             return serveFileWithRange(req, res, previewPath, null);
           }
