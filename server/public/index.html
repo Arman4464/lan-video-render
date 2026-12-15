@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%239b2210'/%3E%3Cpolygon points='9,7 18,12 9,17' fill='%23f4e5cd'/%3E%3C/svg%3E" />
   <link rel="preload" href="/fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/styles.css?v=4" />
+  <link rel="stylesheet" href="/styles.css?v=5" />
 </head>
 <body>
   <div class="paper-sheet">
@@ -78,6 +78,28 @@
       </section>
 
       <div id="hwNotes" class="hw-banner" role="status" aria-live="polite"></div>
+
+      <!-- Desktop Playback Guard (Reduces lag while watching videos during renders) -->
+      <section class="guard-bar" aria-label="Desktop Playback Guard">
+        <div class="guard-left">
+          <strong class="guard-title">Desktop Playback Guard</strong>
+          <span class="guard-hint" id="guardStatusText">Below Normal CPU priority keeps desktop & video responsive while rendering.</span>
+        </div>
+        <div class="guard-controls">
+          <label class="guard-label">
+            <span>Worker Priority</span>
+            <select id="workerPrioritySelect">
+              <option value="below_normal">Below Normal (Recommended)</option>
+              <option value="low">Low / Watch Video (Max Headroom)</option>
+              <option value="normal">Normal (Full Render Priority)</option>
+            </select>
+          </label>
+          <label class="toggle-inline guard-toggle" title="Next WebGL/Remotion job uses CPU SwiftShader instead of GT 710 so GPU stays 100% free for video playback (renders 3D slower)">
+            <input type="checkbox" id="freeGpuToggle" />
+            <span>Free GT 710 GPU (CPU WebGL)</span>
+          </label>
+        </div>
+      </section>
 
       <!-- Primary Two-Column Broadsheet Workspace -->
       <section class="workspace-grid">
@@ -308,6 +330,6 @@
     </main>
   </div>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>

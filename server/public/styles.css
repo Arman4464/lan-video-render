@@ -469,6 +469,68 @@ progress.meter {
   color: var(--ink);
 }
 
+.guard-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  padding: 10px 24px;
+  border-top: 1px solid var(--rule);
+  border-bottom: 2px solid var(--rule-strong);
+  background: rgba(196, 148, 92, 0.28);
+  margin-top: 10px;
+}
+
+.guard-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.guard-title {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink);
+}
+
+.guard-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.guard-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+}
+
+.guard-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.guard-label select {
+  width: auto;
+  min-width: 225px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.guard-toggle {
+  font-weight: 600;
+  padding: 5px 9px;
+  border: 1px solid var(--rule-strong);
+  background: rgba(232, 198, 150, 0.72);
+  border-radius: 3px;
+}
+
 /* Two-Column Workspace */
 .workspace-grid {
   display: grid;

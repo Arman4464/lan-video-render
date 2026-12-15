@@ -300,12 +300,24 @@ async function loadCapabilities() {
     }
     resetBtn.disabled = cap.queue.active > 0 || cap.queue.queued > 0;
 
+    if (cap.settings) {
+      const prioSel = document.getElementById('workerPrioritySelect');
+      const freeGpuChk = document.getElementById('freeGpuToggle');
+      if (prioSel && document.activeElement !== prioSel) {
+        prioSel.value = cap.settings.workerPriority || 'below_normal';
+      }
+      if (freeGpuChk) {
+        freeGpuChk.checked = Boolean(cap.settings.freeGpuForDesktop);
+      }
+      updateGuardHint(cap.settings);
+    }
+
     const notesEl = document.getElementById('hwNotes');
     const nextNotesHtml = (cap.renderHints.notes || [])
       .map((n) => `<div class="hw-note">${escapeHtml(n)}</div>`)
       .join('');
     const capSig = JSON.stringify([
-      cap.hostname, cap.memory.freeGB, cap.queue, cap.npmCache,
+      cap.hostname, cap.memory.freeGB, cap.queue, cap.npmCache, cap.settings,
       cap.renderHints?.recommendedConcurrency, cap.renderHints?.recommendedGl,
       cap.gpus?.[0]?.name, cap.tools?.ffmpeg?.version,
     ]);
@@ -1399,6 +1411,47 @@ document.getElementById('submitForm').addEventListener('submit', async (e) => {
     btn.textContent = 'Queue Render Job';
   }
 });
+
+function updateGuardHint(settings) {
+  const hintEl = document.getElementById('guardStatusText');
+  if (!hintEl || !settings) return;
+  const prioText =
+    settings.workerPriority === 'low'
+      ? 'Low / Watch Video priority (+ 50% FFmpeg threads, yields CPU immediately)'
+      : settings.workerPriority === 'normal'
+        ? 'Normal CPU priority (full render priority)'
+        : 'Below Normal CPU priority (keeps desktop & video responsive)';
+  const gpuText = settings.freeGpuForDesktop
+    ? ' • Next WebGL job uses CPU SwiftShader (GT 710 GPU stays free)'
+    : ' • WebGL uses GT 710 ANGLE';
+  hintEl.textContent = `${prioText}${gpuText}`;
+}
+
+async function saveDesktopGuardSettings() {
+  const prioSel = document.getElementById('workerPrioritySelect');
+  const freeGpuChk = document.getElementById('freeGpuToggle');
+  const hintEl = document.getElementById('guardStatusText');
+  if (!prioSel || !freeGpuChk) return;
+  hintEl.textContent = 'Applying priority to active workers...';
+  try {
+    const res = await apiFetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workerPriority: prioSel.value,
+        freeGpuForDesktop: freeGpuChk.checked,
+      }),
+    });
+    updateGuardHint(res.settings);
+    lastCapUiSig = '';
+    loadCapabilities();
+  } catch (err) {
+    hintEl.textContent = `Failed to apply settings: ${err.message}`;
+  }
+}
+
+document.getElementById('workerPrioritySelect')?.addEventListener('change', saveDesktopGuardSettings);
+document.getElementById('freeGpuToggle')?.addEventListener('change', saveDesktopGuardSettings);
 
 document.getElementById('refreshBtn').addEventListener('click', refreshAll);
 

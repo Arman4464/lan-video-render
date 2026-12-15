@@ -389,12 +389,24 @@ async function main() {
               freeGB: +(os.freemem() / (1024 ** 3)).toFixed(2),
             },
             npmCache: runner.getNpmCacheStats(),
+            settings: runner.getSettings(),
             queue: {
               active: runner.runningCount,
               queued: runner.queue.length,
               maxConcurrent: runner.maxConcurrent,
             },
           });
+          return;
+        }
+
+        // POST /api/settings (live update worker priority & GPU-yield settings)
+        if (req.method === 'POST' && pathname === '/api/settings') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const updated = await runner.updateSettings({
+            workerPriority: body.workerPriority,
+            freeGpuForDesktop: body.freeGpuForDesktop,
+          });
+          sendJson(res, 200, { ok: true, settings: updated });
           return;
         }
 
@@ -795,7 +807,8 @@ async function main() {
               }
               let lock = previewLocks.get(previewPath);
               if (!lock) {
-                lock = execFileAsync(
+                const previewThreads = String(Math.max(2, Math.floor(os.cpus().length / 2)));
+                const ffProc = execFileAsync(
                   'ffmpeg',
                   [
                     '-nostdin',
@@ -804,7 +817,7 @@ async function main() {
                     '-vf', "scale='min(720,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     '-c:v', 'libx264',
                     '-preset', 'superfast',
-                    '-threads', '0',
+                    '-threads', previewThreads,
                     '-crf', '24',
                     '-pix_fmt', 'yuv420p',
                     '-c:a', 'aac',
@@ -813,7 +826,15 @@ async function main() {
                     tmpPreviewPath,
                   ],
                   { timeout: 180000, windowsHide: true, maxBuffer: 1024 * 1024 * 2 }
-                )
+                );
+                if (ffProc.child?.pid) {
+                  try {
+                    os.setPriority(ffProc.child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+                  } catch {
+                    // ignore if exited
+                  }
+                }
+                lock = ffProc
                   .then(() => {
                     if (!fs.existsSync(tmpPreviewPath) || fs.statSync(tmpPreviewPath).size === 0) {
                       throw new Error('FFmpeg produced an empty preview file');

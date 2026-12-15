@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
@@ -6,6 +7,12 @@ import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
 
 const execFileAsync = promisify(execFile);
+
+const PRIORITY_MAP = {
+  low: os.constants.priority.PRIORITY_LOW,
+  below_normal: os.constants.priority.PRIORITY_BELOW_NORMAL,
+  normal: os.constants.priority.PRIORITY_NORMAL,
+};
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.gif']);
 const SHEET_RE = /^(?:contact_sheet|sheet)\.(?:jpg|jpeg|png|webp)$/i;
@@ -125,11 +132,13 @@ export class RenderRunner extends EventEmitter {
     this._logBuffers = new Map();
     this._logFlushTimers = new Map();
     this.npmCacheStatsPath = path.join(this.dataDir, 'npm-cache-stats.json');
+    this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.trashDir = path.join(this.dataDir, '.trash');
     this._npmCacheEntrySizes = new Map();
     this._npmCacheScanPromise = null;
     this._npmCacheGeneration = 0;
     this._npmCacheStats = null;
+    this.settings = this._loadSettings();
 
     this._loadJobs();
     this._loadNpmCacheStatsFast();
@@ -142,6 +151,86 @@ export class RenderRunner extends EventEmitter {
   setCapabilities(cap) {
     this.capabilities = cap;
     this.capabilitiesReady = Promise.resolve(cap);
+  }
+
+  _loadSettings() {
+    const defaults = { workerPriority: 'below_normal', freeGpuForDesktop: false };
+    try {
+      if (fs.existsSync(this.settingsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'));
+        return {
+          workerPriority: PRIORITY_MAP[parsed?.workerPriority] !== undefined ? parsed.workerPriority : 'below_normal',
+          freeGpuForDesktop: Boolean(parsed?.freeGpuForDesktop),
+        };
+      }
+    } catch {
+      // ignore corrupt settings file
+    }
+    return defaults;
+  }
+
+  getSettings() {
+    return { ...this.settings };
+  }
+
+  async updateSettings(next = {}) {
+    if (next.workerPriority && PRIORITY_MAP[next.workerPriority] !== undefined) {
+      this.settings.workerPriority = next.workerPriority;
+    }
+    if (typeof next.freeGpuForDesktop === 'boolean') {
+      this.settings.freeGpuForDesktop = next.freeGpuForDesktop;
+    }
+    try {
+      await fs.promises.writeFile(this.settingsPath, JSON.stringify(this.settings, null, 2));
+    } catch {
+      // ignore optional settings write failure
+    }
+    // Live-apply updated CPU priority to any currently active worker process trees
+    await this.applyPriorityToActiveWorkers();
+    return this.getSettings();
+  }
+
+  async _applyProcessTreePriority(rootPid, mode) {
+    if (!rootPid) return;
+    const prio = PRIORITY_MAP[mode] ?? PRIORITY_MAP.below_normal;
+    try {
+      os.setPriority(rootPid, prio);
+    } catch {
+      return;
+    }
+    if (process.platform === 'win32') {
+      try {
+        const { stdout } = await execFileAsync(
+          'powershell',
+          [
+            '-NoProfile',
+            '-Command',
+            `$q = New-Object System.Collections.Generic.Queue[int]; $q.Enqueue(${Number(rootPid)}); $all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId; $pids = @(); while($q.Count -gt 0){ $cur=$q.Dequeue(); foreach($p in $all){ if($p.ParentProcessId -eq $cur){ $pids += $p.ProcessId; $q.Enqueue($p.ProcessId) } } }; $pids -join ','`,
+          ],
+          { timeout: 3000, windowsHide: true }
+        );
+        for (const s of (stdout || '').trim().split(',')) {
+          const childPid = Number(s);
+          if (childPid > 0) {
+            try {
+              os.setPriority(childPid, prio);
+            } catch {
+              // child already exited
+            }
+          }
+        }
+      } catch {
+        // ignore transient process tree query errors
+      }
+    }
+  }
+
+  async applyPriorityToActiveWorkers() {
+    const tasks = [];
+    for (const child of this.activeProcesses.values()) {
+      if (child?.pid) tasks.push(this._applyProcessTreePriority(child.pid, this.settings.workerPriority));
+    }
+    await Promise.all(tasks);
   }
 
   _loadJobs() {
@@ -1092,18 +1181,26 @@ export class RenderRunner extends EventEmitter {
       if (!replaced.includes(outPath)) {
         replaced = `${replaced} "${outPath}"`;
       }
+      if (this.settings.workerPriority === 'low' && !/\s-threads\s+\d+/i.test(replaced)) {
+        const ecoThreads = Math.max(2, Math.floor(os.cpus().length / 2));
+        replaced = replaced.replace(/^ffmpeg\b/i, `ffmpeg -threads ${ecoThreads}`);
+      }
       this._extractCommandHints(job, replaced);
       return replaced;
     }
 
     if (job.type === 'remotion') {
-      const gl = hints.recommendedGl || 'angle';
+      const gl = this.settings.freeGpuForDesktop ? 'swiftshader' : (hints.recommendedGl || 'angle');
       const conc = hints.recommendedConcurrency || 1;
       if (!cmd) {
         const outPath = path.join(job.outputDir, job.outputFile || 'out.mp4');
         cmd = `npx remotion render --gl=${gl} --concurrency=${conc} --codec=h264 "${outPath}"`;
       } else {
-        if (!/--gl[=\s]/.test(cmd)) cmd += ` --gl=${gl}`;
+        if (this.settings.freeGpuForDesktop && /--gl[=\s]+[^\s]+/i.test(cmd)) {
+          cmd = cmd.replace(/--gl[=\s]+[^\s]+/gi, '--gl=swiftshader');
+        } else if (!/--gl[=\s]/.test(cmd)) {
+          cmd += ` --gl=${gl}`;
+        }
         if (!/--concurrency[=\s]/.test(cmd)) cmd += ` --concurrency=${conc}`;
       }
       this._extractCommandHints(job, cmd);
@@ -1130,8 +1227,18 @@ export class RenderRunner extends EventEmitter {
   _spawnAndStream(job, command, args, cwd, extraEnv = {}, useShell = false, renderStartMs = null) {
     const hints = this.capabilities?.renderHints || {};
     const hasNvenc = Boolean(this.capabilities?.tools?.ffmpeg?.nvenc);
-    const chromiumFlags = (hints.chromiumFlags || []).join(' ');
+    const glBackend = this.settings.freeGpuForDesktop ? 'swiftshader' : (hints.recommendedGl || 'angle');
+    const chromiumFlags = this.settings.freeGpuForDesktop
+      ? [
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-webgl',
+          '--ignore-gpu-blocklist',
+          '--disable-dev-shm-usage',
+        ].join(' ')
+      : (hints.chromiumFlags || []).join(' ');
     const perfState = { lastFrame: null, lastTs: Date.now() };
+    const ecoEnv = this.settings.workerPriority === 'low' ? { UV_THREADPOOL_SIZE: '2' } : {};
 
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, {
@@ -1141,17 +1248,26 @@ export class RenderRunner extends EventEmitter {
         detached: process.platform !== 'win32',
         env: {
           ...process.env,
+          ...ecoEnv,
           ...extraEnv,
           LAN_RENDER_WORKER: '1',
           LAN_RENDER_OUTPUT_DIR: job.outputDir,
           LAN_RENDER_ENCODER: hints.recommendedEncoder || 'libx264',
           LAN_RENDER_NVENC: hasNvenc ? '1' : '0',
-          LAN_RENDER_GL: hints.recommendedGl || 'angle',
+          LAN_RENDER_GL: glBackend,
           LAN_RENDER_CONCURRENCY: String(hints.recommendedConcurrency || 1),
           CHROMIUM_FLAGS: process.env.CHROMIUM_FLAGS || chromiumFlags,
         },
       });
       this.activeProcesses.set(job.id, child);
+      if (child.pid) {
+        const prio = PRIORITY_MAP[this.settings.workerPriority] ?? PRIORITY_MAP.below_normal;
+        try {
+          os.setPriority(child.pid, prio);
+        } catch {
+          // ignore if exited immediately
+        }
+      }
 
       const handleChunk = (d) => {
         const text = d.toString('utf8');
