@@ -302,12 +302,12 @@ async function loadCapabilities() {
 
     if (cap.settings) {
       const prioSel = document.getElementById('workerPrioritySelect');
-      const freeGpuChk = document.getElementById('freeGpuToggle');
+      const reserveChk = document.getElementById('reserveCoreToggle');
       if (prioSel && document.activeElement !== prioSel) {
         prioSel.value = cap.settings.workerPriority || 'below_normal';
       }
-      if (freeGpuChk) {
-        freeGpuChk.checked = Boolean(cap.settings.freeGpuForDesktop);
+      if (reserveChk) {
+        reserveChk.checked = Boolean(cap.settings.reserveCpuCore);
       }
       updateGuardHint(cap.settings);
     }
@@ -1420,26 +1420,26 @@ function updateGuardHint(settings) {
       ? 'Low / Watch Video priority (+ 50% FFmpeg threads, yields CPU immediately)'
       : settings.workerPriority === 'normal'
         ? 'Normal CPU priority (full render priority)'
-        : 'Below Normal CPU priority (keeps desktop & video responsive)';
-  const gpuText = settings.freeGpuForDesktop
-    ? ' • Next WebGL job uses CPU SwiftShader (GT 710 GPU stays free)'
-    : ' • WebGL uses GT 710 ANGLE';
-  hintEl.textContent = `${prioText}${gpuText}`;
+        : 'Below Normal CPU priority (keeps desktop & VLC responsive)';
+  const coreText = settings.reserveCpuCore
+    ? ' • 1 CPU core (2 threads) reserved for VLC/Browser • GT 710 GPU rendering'
+    : ' • GT 710 GPU rendering';
+  hintEl.textContent = `${prioText}${coreText}`;
 }
 
 async function saveDesktopGuardSettings() {
   const prioSel = document.getElementById('workerPrioritySelect');
-  const freeGpuChk = document.getElementById('freeGpuToggle');
+  const reserveChk = document.getElementById('reserveCoreToggle');
   const hintEl = document.getElementById('guardStatusText');
-  if (!prioSel || !freeGpuChk) return;
-  hintEl.textContent = 'Applying priority to active workers...';
+  if (!prioSel || !reserveChk) return;
+  hintEl.textContent = 'Applying priority & core reservation to active workers...';
   try {
     const res = await apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         workerPriority: prioSel.value,
-        freeGpuForDesktop: freeGpuChk.checked,
+        reserveCpuCore: reserveChk.checked,
       }),
     });
     updateGuardHint(res.settings);
@@ -1451,7 +1451,7 @@ async function saveDesktopGuardSettings() {
 }
 
 document.getElementById('workerPrioritySelect')?.addEventListener('change', saveDesktopGuardSettings);
-document.getElementById('freeGpuToggle')?.addEventListener('change', saveDesktopGuardSettings);
+document.getElementById('reserveCoreToggle')?.addEventListener('change', saveDesktopGuardSettings);
 
 document.getElementById('refreshBtn').addEventListener('click', refreshAll);
 

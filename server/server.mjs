@@ -399,12 +399,12 @@ async function main() {
           return;
         }
 
-        // POST /api/settings (live update worker priority & GPU-yield settings)
+        // POST /api/settings (live update worker priority & CPU-core reservation)
         if (req.method === 'POST' && pathname === '/api/settings') {
           const body = await readJsonBody(req).catch(() => ({}));
           const updated = await runner.updateSettings({
             workerPriority: body.workerPriority,
-            freeGpuForDesktop: body.freeGpuForDesktop,
+            reserveCpuCore: body.reserveCpuCore,
           });
           sendJson(res, 200, { ok: true, settings: updated });
           return;

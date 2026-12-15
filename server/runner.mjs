@@ -154,13 +154,13 @@ export class RenderRunner extends EventEmitter {
   }
 
   _loadSettings() {
-    const defaults = { workerPriority: 'below_normal', freeGpuForDesktop: false };
+    const defaults = { workerPriority: 'below_normal', reserveCpuCore: false };
     try {
       if (fs.existsSync(this.settingsPath)) {
         const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'));
         return {
           workerPriority: PRIORITY_MAP[parsed?.workerPriority] !== undefined ? parsed.workerPriority : 'below_normal',
-          freeGpuForDesktop: Boolean(parsed?.freeGpuForDesktop),
+          reserveCpuCore: Boolean(parsed?.reserveCpuCore),
         };
       }
     } catch {
@@ -177,58 +177,65 @@ export class RenderRunner extends EventEmitter {
     if (next.workerPriority && PRIORITY_MAP[next.workerPriority] !== undefined) {
       this.settings.workerPriority = next.workerPriority;
     }
-    if (typeof next.freeGpuForDesktop === 'boolean') {
-      this.settings.freeGpuForDesktop = next.freeGpuForDesktop;
+    if (typeof next.reserveCpuCore === 'boolean') {
+      this.settings.reserveCpuCore = next.reserveCpuCore;
     }
     try {
       await fs.promises.writeFile(this.settingsPath, JSON.stringify(this.settings, null, 2));
     } catch {
       // ignore optional settings write failure
     }
-    // Live-apply updated CPU priority to any currently active worker process trees
-    await this.applyPriorityToActiveWorkers();
+    // Live-apply updated CPU priority & core affinity to any active worker process trees
+    await this.applyGuardToActiveWorkers();
     return this.getSettings();
   }
 
-  async _applyProcessTreePriority(rootPid, mode) {
+  _getAffinityMask() {
+    const cores = Math.max(1, os.cpus().length);
+    if (this.settings.reserveCpuCore && cores >= 4) {
+      // Leave 2 logical threads (1 HT physical core on i7-3770) free for VLC/browser/DWM
+      return (1 << Math.min(30, cores - 2)) - 1;
+    }
+    return (1 << Math.min(30, cores)) - 1;
+  }
+
+  async _applyProcessTreeGuard(rootPid, settings = this.settings) {
     if (!rootPid) return;
-    const prio = PRIORITY_MAP[mode] ?? PRIORITY_MAP.below_normal;
+    const prio = PRIORITY_MAP[settings.workerPriority] ?? PRIORITY_MAP.below_normal;
     try {
       os.setPriority(rootPid, prio);
     } catch {
       return;
     }
     if (process.platform === 'win32') {
+      const mask = this._getAffinityMask();
       try {
-        const { stdout } = await execFileAsync(
+        await execFileAsync(
           'powershell',
           [
             '-NoProfile',
             '-Command',
-            `$q = New-Object System.Collections.Generic.Queue[int]; $q.Enqueue(${Number(rootPid)}); $all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId; $pids = @(); while($q.Count -gt 0){ $cur=$q.Dequeue(); foreach($p in $all){ if($p.ParentProcessId -eq $cur){ $pids += $p.ProcessId; $q.Enqueue($p.ProcessId) } } }; $pids -join ','`,
+            `$q = New-Object System.Collections.Generic.Queue[int]; $q.Enqueue(${Number(rootPid)}); $all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId; $pids = @(${Number(rootPid)}); while($q.Count -gt 0){ $cur=$q.Dequeue(); foreach($p in $all){ if($p.ParentProcessId -eq $cur){ $pids += $p.ProcessId; $q.Enqueue($p.ProcessId) } } }; foreach($id in $pids){ try{ (Get-Process -Id $id -ErrorAction Stop).ProcessorAffinity = [IntPtr]${mask} }catch{} }; $pids -join ','`,
           ],
           { timeout: 3000, windowsHide: true }
-        );
-        for (const s of (stdout || '').trim().split(',')) {
-          const childPid = Number(s);
-          if (childPid > 0) {
-            try {
-              os.setPriority(childPid, prio);
-            } catch {
-              // child already exited
+        ).then(({ stdout }) => {
+          for (const s of (stdout || '').trim().split(',')) {
+            const pid = Number(s);
+            if (pid > 0) {
+              try { os.setPriority(pid, prio); } catch { /* exited */ }
             }
           }
-        }
+        });
       } catch {
         // ignore transient process tree query errors
       }
     }
   }
 
-  async applyPriorityToActiveWorkers() {
+  async applyGuardToActiveWorkers() {
     const tasks = [];
     for (const child of this.activeProcesses.values()) {
-      if (child?.pid) tasks.push(this._applyProcessTreePriority(child.pid, this.settings.workerPriority));
+      if (child?.pid) tasks.push(this._applyProcessTreeGuard(child.pid, this.settings));
     }
     await Promise.all(tasks);
   }
@@ -1190,17 +1197,13 @@ export class RenderRunner extends EventEmitter {
     }
 
     if (job.type === 'remotion') {
-      const gl = this.settings.freeGpuForDesktop ? 'swiftshader' : (hints.recommendedGl || 'angle');
+      const gl = hints.recommendedGl || 'angle';
       const conc = hints.recommendedConcurrency || 1;
       if (!cmd) {
         const outPath = path.join(job.outputDir, job.outputFile || 'out.mp4');
         cmd = `npx remotion render --gl=${gl} --concurrency=${conc} --codec=h264 "${outPath}"`;
       } else {
-        if (this.settings.freeGpuForDesktop && /--gl[=\s]+[^\s]+/i.test(cmd)) {
-          cmd = cmd.replace(/--gl[=\s]+[^\s]+/gi, '--gl=swiftshader');
-        } else if (!/--gl[=\s]/.test(cmd)) {
-          cmd += ` --gl=${gl}`;
-        }
+        if (!/--gl[=\s]/.test(cmd)) cmd += ` --gl=${gl}`;
         if (!/--concurrency[=\s]/.test(cmd)) cmd += ` --concurrency=${conc}`;
       }
       this._extractCommandHints(job, cmd);
@@ -1227,16 +1230,8 @@ export class RenderRunner extends EventEmitter {
   _spawnAndStream(job, command, args, cwd, extraEnv = {}, useShell = false, renderStartMs = null) {
     const hints = this.capabilities?.renderHints || {};
     const hasNvenc = Boolean(this.capabilities?.tools?.ffmpeg?.nvenc);
-    const glBackend = this.settings.freeGpuForDesktop ? 'swiftshader' : (hints.recommendedGl || 'angle');
-    const chromiumFlags = this.settings.freeGpuForDesktop
-      ? [
-          '--use-gl=angle',
-          '--use-angle=swiftshader',
-          '--enable-webgl',
-          '--ignore-gpu-blocklist',
-          '--disable-dev-shm-usage',
-        ].join(' ')
-      : (hints.chromiumFlags || []).join(' ');
+    const glBackend = hints.recommendedGl || 'angle';
+    const chromiumFlags = (hints.chromiumFlags || []).join(' ');
     const perfState = { lastFrame: null, lastTs: Date.now() };
     const ecoEnv = this.settings.workerPriority === 'low' ? { UV_THREADPOOL_SIZE: '2' } : {};
 
@@ -1260,12 +1255,24 @@ export class RenderRunner extends EventEmitter {
         },
       });
       this.activeProcesses.set(job.id, child);
+      const guardTimers = [];
       if (child.pid) {
         const prio = PRIORITY_MAP[this.settings.workerPriority] ?? PRIORITY_MAP.below_normal;
         try {
           os.setPriority(child.pid, prio);
         } catch {
           // ignore if exited immediately
+        }
+        if (process.platform === 'win32') {
+          for (const delay of [1200, 3500]) {
+            const t = setTimeout(() => {
+              if (this.activeProcesses.get(job.id) === child) {
+                this._applyProcessTreeGuard(child.pid, this.settings).catch(() => {});
+              }
+            }, delay);
+            t.unref?.();
+            guardTimers.push(t);
+          }
         }
       }
 
@@ -1278,10 +1285,12 @@ export class RenderRunner extends EventEmitter {
       child.stdout?.on('data', handleChunk);
       child.stderr?.on('data', handleChunk);
       child.on('error', (err) => {
+        guardTimers.forEach(clearTimeout);
         this.activeProcesses.delete(job.id);
         reject(err);
       });
       child.on('close', (code) => {
+        guardTimers.forEach(clearTimeout);
         this.activeProcesses.delete(job.id);
         resolve(code ?? 1);
       });
