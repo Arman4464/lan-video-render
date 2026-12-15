@@ -1337,7 +1337,7 @@ async function uploadFileResumable(file, meta) {
   const barEl = document.getElementById('uploadProgressBar');
   wrap.hidden = false;
 
-  const uploadKey = `${file.name}-${file.size}-${file.lastModified}`;
+  const uploadKey = `${file.name}-${file.size}-${file.lastModified}-${meta.type || ''}-${meta.cmd || ''}`;
   const init = await apiFetch('/api/jobs/upload/init', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

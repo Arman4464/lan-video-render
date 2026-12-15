@@ -147,7 +147,7 @@ async function downloadJobOutput(cfg, jobId, outPath) {
     finalPath = path.join(finalPath, remoteName);
   }
   fs.mkdirSync(path.dirname(finalPath), { recursive: true });
-  const partPath = `${finalPath}.part`;
+  let partPath = `${finalPath}.part`;
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const existing = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
@@ -155,7 +155,15 @@ async function downloadJobOutput(cfg, jobId, outPath) {
     try {
       const res = await fetch(`${cfg.url}/api/jobs/${encodeURIComponent(jobId)}/download`, { headers });
       if (res.status === 416) {
-        break;
+        const cr = res.headers.get('content-range') || '';
+        const totalM = cr.match(/bytes\s+\*\/(\d+)/i);
+        const total = totalM ? Number(totalM[1]) : null;
+        if (total !== null && existing === total) {
+          break;
+        }
+        // Oversized or stale .part file — reset and retry from 0
+        fs.rmSync(partPath, { force: true });
+        continue;
       }
       if (!res.ok) {
         throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
@@ -163,7 +171,15 @@ async function downloadJobOutput(cfg, jobId, outPath) {
       const cd = res.headers.get('content-disposition') || '';
       const m = cd.match(/filename="([^"]+)"/);
       if (m && outPath && fs.existsSync(outPath) && fs.statSync(outPath).isDirectory()) {
-        finalPath = path.join(path.resolve(outPath), m[1]);
+        const resolvedFinal = path.join(path.resolve(outPath), m[1]);
+        if (resolvedFinal !== finalPath) {
+          finalPath = resolvedFinal;
+          const nextPart = `${finalPath}.part`;
+          if (fs.existsSync(partPath) && !fs.existsSync(nextPart)) {
+            fs.renameSync(partPath, nextPart);
+          }
+          partPath = nextPart;
+        }
       }
 
       const append = res.status === 206 && existing > 0;

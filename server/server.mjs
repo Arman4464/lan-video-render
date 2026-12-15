@@ -7,6 +7,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { pipeline } from 'node:stream/promises';
 import { detectCapabilities, getFastBaselineCapabilities } from './capabilities.mjs';
 import { RenderRunner } from './runner.mjs';
 
@@ -53,7 +54,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
   if (buf.length >= 1024 && /\bgzip\b/i.test(acceptEnc)) {
     gzipAsync(buf, { level: 6 })
       .then((gz) => {
-        if (res.writableEnded) return;
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(status, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Encoding': 'gzip',
@@ -65,7 +66,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
         res.end(gz);
       })
       .catch(() => {
-        if (res.writableEnded) return;
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(status, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': buf.length,
@@ -195,10 +196,21 @@ function readJsonBody(req, maxBytes = 1024 * 1024 * 5) {
   });
 }
 
-function parseMultipart(req, boundary, destDir) {
+function parseMultipart(req, boundary, destDir, maxBytes = 512 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        const err = new Error('Multipart body exceeds 512 MB limit (use resumable chunked upload)');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('error', reject);
     req.on('end', () => {
       try {
@@ -523,13 +535,7 @@ async function main() {
                 receivedBytes: currentSize,
               });
             }
-            await new Promise((resolve, reject) => {
-              const ws = fs.createWriteStream(partPath, { flags: 'a' });
-              req.pipe(ws);
-              ws.on('finish', resolve);
-              ws.on('error', reject);
-              req.on('error', reject);
-            });
+            await pipeline(req, fs.createWriteStream(partPath, { flags: 'a' }));
             const receivedBytes = fs.statSync(partPath).size;
             return sendJson(res, 200, { uploadId, receivedBytes });
           }
@@ -566,18 +572,21 @@ async function main() {
           const metaHeader = req.headers['x-lan-render-meta'];
           let meta = {};
           if (metaHeader) {
-            meta = JSON.parse(Buffer.from(String(metaHeader), 'base64').toString('utf8'));
+            try {
+              meta = JSON.parse(Buffer.from(String(metaHeader), 'base64').toString('utf8'));
+            } catch {
+              return sendJson(res, 400, { error: 'Invalid X-Lan-Render-Meta header' });
+            }
           }
           const filename = path.basename(meta.filename || 'bundle.tar.gz').replace(/[^\w.\-() ]+/g, '_');
           const uploadPath = path.join(UPLOADS_DIR, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${filename}`);
 
-          await new Promise((resolve, reject) => {
-            const ws = fs.createWriteStream(uploadPath);
-            req.pipe(ws);
-            ws.on('finish', resolve);
-            ws.on('error', reject);
-            req.on('error', reject);
-          });
+          try {
+            await pipeline(req, fs.createWriteStream(uploadPath));
+          } catch (err) {
+            try { fs.rmSync(uploadPath, { force: true }); } catch { /* ignore */ }
+            throw err;
+          }
 
           const lower = filename.toLowerCase();
           const isArchive = lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar') || lower.endsWith('.zip');
@@ -864,7 +873,9 @@ async function main() {
 
         sendJson(res, 404, { error: 'API route not found' });
       } catch (err) {
-        sendJson(res, 500, { error: err.message || 'Internal server error' });
+        if (!res.headersSent) {
+          sendJson(res, err.statusCode || 500, { error: err.message || 'Internal server error' });
+        }
       }
       return;
     }
@@ -872,13 +883,21 @@ async function main() {
     // Static Web UI routes (RAM + pre-compressed br/gzip + fs.watch invalidation)
     let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const targetPath = path.resolve(PUBLIC_DIR, relPath);
-    if (!targetPath.startsWith(PUBLIC_DIR)) {
+    if (targetPath !== PUBLIC_DIR && !targetPath.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
       return;
     }
     serveStaticCached(req, res, targetPath);
   });
+
+  const gracefulShutdown = () => {
+    try { runner.flushSync(); } catch { /* ignore */ }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGINT', gracefulShutdown);
+  process.once('SIGTERM', gracefulShutdown);
 
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;

@@ -310,8 +310,10 @@ export class RenderRunner extends EventEmitter {
     this._saveInFlight = true;
     const payload = this._latestDbJson;
     this._savePending = false;
+    const tmpPath = `${this.dbPath}.tmp`;
     fs.promises
-      .writeFile(this.dbPath, payload)
+      .writeFile(tmpPath, payload)
+      .then(() => fs.promises.rename(tmpPath, this.dbPath))
       .catch(() => {
         try {
           fs.writeFileSync(this.dbPath, payload);
@@ -325,6 +327,21 @@ export class RenderRunner extends EventEmitter {
           this._drainDbSave();
         }
       });
+  }
+
+  flushSync() {
+    for (const id of this._logBuffers.keys()) {
+      this._flushLog(id);
+    }
+    if (this._latestDbJson) {
+      try {
+        const tmpPath = `${this.dbPath}.tmp`;
+        fs.writeFileSync(tmpPath, this._latestDbJson);
+        fs.renameSync(tmpPath, this.dbPath);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   _removePathBackground(targetPath) {
@@ -1301,13 +1318,18 @@ export class RenderRunner extends EventEmitter {
   }
 
   async _collectOutputs(job, startTimeMs) {
+    const copiedSources = new Set();
+    const resolvedWorkRoot = path.resolve(job.workDir);
+
     // 1. Copy specified outputFile in workDir -> outputDir (always overwrite on retry)
     if (job.outputFile) {
       const candidate = path.resolve(job.workDir, job.outputFile);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const insideWork = candidate === resolvedWorkRoot || candidate.startsWith(resolvedWorkRoot + path.sep);
+      if (insideWork && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         const dest = path.join(job.outputDir, path.basename(candidate));
         if (path.resolve(candidate) !== path.resolve(dest)) {
-          fs.copyFileSync(candidate, dest);
+          await fs.promises.copyFile(candidate, dest);
+          copiedSources.add(path.resolve(candidate));
         }
       }
     }
@@ -1331,10 +1353,11 @@ export class RenderRunner extends EventEmitter {
     };
     scanWork(job.workDir);
 
-    for (const v of workFiles) {
-      const dest = path.join(job.outputDir, v.name);
-      fs.copyFileSync(v.full, dest);
-    }
+    await Promise.all(
+      workFiles
+        .filter((v) => !copiedSources.has(path.resolve(v.full)))
+        .map((v) => fs.promises.copyFile(v.full, path.join(job.outputDir, v.name)))
+    );
 
     // 3. Probe all outputs in outputDir with ffprobe in parallel
     let finalOutputs = [];
@@ -1452,7 +1475,7 @@ export class RenderRunner extends EventEmitter {
           this._saveJobs();
           this.emit(`status:${job.id}`, job.status);
           setTimeout(() => {
-            if (job.status === 'queued') {
+            if (this.jobs.get(job.id) === job && job.status === 'queued') {
               this.queue.unshift(job.id);
               this._pump();
             }
