@@ -194,9 +194,9 @@ export class RenderRunner extends EventEmitter {
     const cores = Math.max(1, os.cpus().length);
     if (this.settings.reserveCpuCore && cores >= 4) {
       // Leave 2 logical threads (1 HT physical core on i7-3770) free for VLC/browser/DWM
-      return (1 << Math.min(30, cores - 2)) - 1;
+      return ((1n << BigInt(Math.min(62, cores - 2))) - 1n).toString();
     }
-    return (1 << Math.min(30, cores)) - 1;
+    return ((1n << BigInt(Math.min(62, cores))) - 1n).toString();
   }
 
   async _applyProcessTreeGuard(rootPid, settings = this.settings) {
@@ -1190,7 +1190,10 @@ export class RenderRunner extends EventEmitter {
       }
       if (this.settings.workerPriority === 'low' && !/\s-threads\s+\d+/i.test(replaced)) {
         const ecoThreads = Math.max(2, Math.floor(os.cpus().length / 2));
-        replaced = replaced.replace(/^ffmpeg\b/i, `ffmpeg -threads ${ecoThreads}`);
+        const outIdx = replaced.lastIndexOf(`"${outPath}"`);
+        if (outIdx > 0) {
+          replaced = `${replaced.slice(0, outIdx)}-threads ${ecoThreads} ${replaced.slice(outIdx)}`;
+        }
       }
       this._extractCommandHints(job, replaced);
       return replaced;
